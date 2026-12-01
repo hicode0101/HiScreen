@@ -29,6 +29,11 @@ base64 = "0.22"
 # Microphone capture (all platforms; system audio uses WASAPI on Windows)
 cpal = "0.15"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Mic TCC permission check (AVCaptureDevice.authorizationStatus); version
+# matches tauri's own objc2 so the crate is shared.
+objc2 = "0.6"
+
 [target."cfg(windows)".dependencies]
 # Versions must stay in sync with tauri's own WebView2 deps so the COM types unify.
 webview2-com = "0.39"

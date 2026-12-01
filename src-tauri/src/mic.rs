@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{downmix, AudioFeed, FeedKind};
 use crate::hub::{Hub, LogLevel};
+use crate::mic_perm;
 
 pub struct MicHandle {
     stop: Arc<AtomicBool>,
@@ -128,69 +129,108 @@ fn capture_session(
 
     let channels = config.channels() as usize;
     let rate = config.sample_rate().0;
-    let (tx, rx) = mpsc::channel::<Vec<f32>>();
-    let err_fn = |e| eprintln!("[hiscreen:mic] stream error: {e}");
+    let sample_format = config.sample_format();
+    let stream_config: cpal::StreamConfig = config.into();
 
-    let stream_result = match config.sample_format() {
-        cpal::SampleFormat::F32 => device.build_input_stream(
-            &config.into(),
-            move |data: &[f32], _| {
-                let _ = tx.send(downmix(data, channels, |s| s));
-            },
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::I16 => device.build_input_stream(
-            &config.into(),
-            move |data: &[i16], _| {
-                let _ = tx.send(downmix(data, channels, |s| s as f32 / 32768.0));
-            },
-            err_fn,
-            None,
-        ),
-        cpal::SampleFormat::U16 => device.build_input_stream(
-            &config.into(),
-            move |data: &[u16], _| {
-                let _ = tx.send(downmix(data, channels, |s| (s as f32 - 32768.0) / 32768.0));
-            },
-            err_fn,
-            None,
-        ),
-        _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
-    };
-    let Ok(stream) = stream_result else {
-        return Err("不支持的采样格式".into());
-    };
-    if stream.play().is_err() {
-        return Err("设备启动失败".into());
-    }
-    let name = device.name().unwrap_or_else(|_| device_name.to_string());
-    hub.log(
-        LogLevel::Success,
-        format!("麦克风已连接（{name} {rate}Hz/{channels}ch）"),
-    );
+    // macOS TCC gate: a denied mic permission makes CoreAudio deliver
+    // all-zero samples without any error, so wait it out and reconnect
+    // automatically once granted. Other platforms proceed immediately.
+    let mut warned = false;
+    loop {
+        if !mic_perm::wait_authorized(hub, stop, &mut warned) {
+            return Ok(()); // stopped while waiting for permission
+        }
 
-    let mut feed = AudioFeed::new(hub.clone(), FeedKind::Mic);
-    // Capture streams deliver packets continuously (even in silence), so a
-    // long gap means the device died (unplugged / disabled) — retry.
-    let mut last_packet = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(samples) => {
-                last_packet = Instant::now();
-                feed.push(&samples, rate);
+        let (tx, rx) = mpsc::channel::<Vec<f32>>();
+        let err_fn = {
+            let hub = hub.clone();
+            move |e| {
+                eprintln!("[hiscreen:mic] stream error: {e}");
+                hub.log(LogLevel::Warn, format!("麦克风流错误: {e}"));
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if last_packet.elapsed() > Duration::from_secs(2) {
-                    drop(stream);
-                    return Err("麦克风无数据（设备可能已断开）".into());
+        };
+
+        let stream_result = match sample_format {
+            cpal::SampleFormat::F32 => device.build_input_stream(
+                &stream_config,
+                move |data: &[f32], _| {
+                    let _ = tx.send(downmix(data, channels, |s| s));
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::I16 => device.build_input_stream(
+                &stream_config,
+                move |data: &[i16], _| {
+                    let _ = tx.send(downmix(data, channels, |s| s as f32 / 32768.0));
+                },
+                err_fn,
+                None,
+            ),
+            cpal::SampleFormat::U16 => device.build_input_stream(
+                &stream_config,
+                move |data: &[u16], _| {
+                    let _ = tx.send(downmix(data, channels, |s| (s as f32 - 32768.0) / 32768.0));
+                },
+                err_fn,
+                None,
+            ),
+            _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+        };
+        let Ok(stream) = stream_result else {
+            return Err("不支持的采样格式".into());
+        };
+        if stream.play().is_err() {
+            return Err("设备启动失败".into());
+        }
+        let name = device.name().unwrap_or_else(|_| device_name.to_string());
+        hub.log(
+            LogLevel::Success,
+            format!("麦克风已连接（{name} {rate}Hz/{channels}ch）"),
+        );
+
+        let mut feed = AudioFeed::new(hub.clone(), FeedKind::Mic);
+        // Capture streams deliver packets continuously (even in silence), so a
+        // long gap means the device died (unplugged / disabled) — retry.
+        let mut last_packet = Instant::now();
+        // The stream may have opened while the system permission prompt was
+        // unanswered; once packets flow the prompt has been answered, and a
+        // denial means silence — re-check until it is resolved.
+        let mut auth_recheck = cfg!(target_os = "macos");
+        while !stop.load(Ordering::Relaxed) {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(samples) => {
+                    last_packet = Instant::now();
+                    if auth_recheck {
+                        match mic_perm::state() {
+                            mic_perm::AuthState::Denied => {
+                                mic_perm::warn_denied_once(hub, &mut warned);
+                                drop(stream);
+                                break; // reopen through the permission gate
+                            }
+                            mic_perm::AuthState::Authorized => auth_recheck = false,
+                            mic_perm::AuthState::NotDetermined => {} // prompt still up
+                        }
+                    }
+                    feed.push(&samples, rate);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // No packets arrive while the system prompt is unanswered.
+                    if matches!(mic_perm::state(), mic_perm::AuthState::NotDetermined) {
+                        continue;
+                    }
+                    if last_packet.elapsed() > Duration::from_secs(2) {
+                        drop(stream);
+                        return Err("麦克风无数据（设备可能已断开）".into());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("麦克风流已结束".into());
                 }
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("麦克风流已结束".into());
-            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
         }
     }
-    drop(stream);
-    Ok(())
 }

@@ -12,6 +12,7 @@ dependencies = [
  "cpal",
  "futures-util",
  "jpeg-encoder",
+ "objc2",
  "qrcode",
  "scrap",
  "serde",

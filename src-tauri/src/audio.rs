@@ -481,8 +481,24 @@ fn run_unix(hub: Arc<Hub>, stop: Arc<AtomicBool>) {
 
     let channels = config.channels() as usize;
     let rate = config.sample_rate().0;
+
+    // macOS: the fallback "system audio" source is an input device (the
+    // mic), so it needs the same TCC permission gate as the mic thread.
+    // A denial here would again mean silent all-zero capture, so wait for
+    // the user to grant before opening the device.
+    let mut warned = false;
+    if !crate::mic_perm::wait_authorized(&hub, &stop, &mut warned) {
+        return;
+    }
+
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
-    let err_fn = |e| eprintln!("[hiscreen:audio] stream error: {e}");
+    let err_fn = {
+        let hub = hub.clone();
+        move |e| {
+            eprintln!("[hiscreen:audio] stream error: {e}");
+            hub.log(LogLevel::Warn, format!("音频流错误: {e}"));
+        }
+    };
 
     let stream_result = match config.sample_format() {
         cpal::SampleFormat::F32 => device.build_input_stream(
@@ -525,9 +541,19 @@ fn run_unix(hub: Arc<Hub>, stop: Arc<AtomicBool>) {
     );
 
     let mut feed = AudioFeed::new(hub.clone(), FeedKind::System);
+    // Same post-open recheck as the mic thread: if the prompt was answered
+    // with a denial this stream runs on zeros, which only deserves one
+    // warning (the next share session reconnects through the gate).
+    let mut auth_recheck = cfg!(target_os = "macos");
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(samples) => feed.push(&samples, rate),
+            Ok(samples) => {
+                if auth_recheck {
+                    auth_recheck = false;
+                    crate::mic_perm::warn_if_denied(&hub, &mut warned);
+                }
+                feed.push(&samples, rate);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }

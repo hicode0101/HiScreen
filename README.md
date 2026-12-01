@@ -204,6 +204,8 @@ HiScreen/
 
 **调整推流参数**：采集 fps / JPEG 质量经 `Hub` 的原子量实时生效（`update_share_params` 命令）；观众页协议见 `server/viewer.html` 头部注释与 `server/mod.rs` 的 `handle_control`。
 
+**macOS 麦克风权限**：麦克风采集受 macOS TCC 权限管控，`src-tauri/Info.plist` 的 `NSMicrophoneUsageDescription` 必须存在（打包时 Tauri 会自动合并）。权限被拒时 CoreAudio 不报错、只送全零采样（表现为电平恒为 -90 dB），`src/mic_perm.rs` 负责检测并在授权后自动恢复采集。测试请用打包后的 .app（`tauri dev` 运行的裸二进制权限归属终端应用）；改过授权状态可用 `tccutil reset Microphone com.hicode.hiscreen` 重置后再弹窗。
+
 ## 📄 相关文档
 
 - [build.bat](build.bat) — Windows 本地构建脚本用法

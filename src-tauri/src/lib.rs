@@ -9,6 +9,7 @@ pub mod config;
 pub mod cursor;
 pub mod hub;
 pub mod mic;
+pub mod mic_perm;
 pub mod server;
 
 use std::sync::atomic::{AtomicU64, Ordering};
