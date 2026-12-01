@@ -37,6 +37,7 @@
   "audience": {
     "title": "Viewers",
     "pageTitle": "Viewers",
+    "nick": "Nickname",
     "ip": "IP Address",
     "ipSortTip": "Click to sort by IP address",
     "device": "Device",

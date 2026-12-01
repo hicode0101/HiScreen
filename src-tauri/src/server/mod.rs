@@ -24,7 +24,8 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::hub::{
-    now_ms, Hub, LogLevel, PwFail, ViewerEntry, PW_BAN_DURATION, PW_MAX_FAILS, STREAM_MAX_WIDTH,
+    now_ms, valid_nick, Hub, LogLevel, PwFail, ViewerEntry, PW_BAN_DURATION, PW_MAX_FAILS,
+    STREAM_MAX_WIDTH,
 };
 
 const VIEWER_HTML: &str = include_str!("viewer.html");
@@ -336,6 +337,7 @@ async fn viewer_socket(socket: WebSocket, hub: Arc<Hub>, ip: IpAddr) {
         os: Mutex::new(String::new()),
         browser: Mutex::new(String::new()),
         addr: ip.to_string(),
+        nick: Mutex::new(String::new()),
         audio_on: AtomicBool::new(true),
         latency_ms: AtomicU32::new(0),
         since_ms: now_ms(),
@@ -548,6 +550,21 @@ fn remove_viewer(hub: &Hub, entry: &Arc<ViewerEntry>) {
     hub.log(LogLevel::Info, format!("观众离开: {}{who}", entry.addr));
 }
 
+/// Validate and store a viewer nickname. Rejections are logged (the viewer
+/// page filters live, so a rejection there means a hand-crafted message).
+fn apply_nick(hub: &Hub, entry: &Arc<ViewerEntry>, nick: &str) {
+    let nick = nick.trim();
+    if !valid_nick(nick) {
+        hub.log(
+            LogLevel::Warn,
+            format!("昵称不合法（已拒绝）: {:?} ({})", nick, entry.addr),
+        );
+        return;
+    }
+    *entry.nick.lock().unwrap() = nick.to_string();
+    hub.log(LogLevel::Info, format!("观众昵称: {nick} ({})", entry.addr));
+}
+
 /// Interpret one control message from a viewer.
 fn handle_control(
     hub: &Hub,
@@ -564,7 +581,16 @@ fn handle_control(
             let browser = v.get("browser").and_then(|x| x.as_str()).unwrap_or("Browser");
             *entry.os.lock().unwrap() = os.to_string();
             *entry.browser.lock().unwrap() = browser.to_string();
+            // The viewer page restores a saved nickname on reconnect and
+            // sends it with the hello — same rules as the mid-session change.
+            if let Some(nick) = v.get("nick").and_then(|x| x.as_str()) {
+                apply_nick(hub, entry, nick);
+            }
             hub.log(LogLevel::Info, format!("观众识别: {os} · {browser} ({})", entry.addr));
+        }
+        Some("nick") => {
+            let nick = v.get("nick").and_then(|x| x.as_str()).unwrap_or("");
+            apply_nick(hub, entry, nick);
         }
         Some("ping") => {
             // Client-initiated latency probe: echo the timestamp back.

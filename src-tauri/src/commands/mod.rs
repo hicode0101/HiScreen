@@ -96,6 +96,7 @@ pub fn capture_preview(state: State<MediaState>, display_id: usize) -> Result<St
 #[serde(rename_all = "camelCase")]
 pub struct ViewerInfo {
     pub id: usize,
+    pub nick: String,
     pub os: String,
     pub browser: String,
     pub addr: String,
@@ -108,6 +109,7 @@ impl ViewerInfo {
     fn from_entry(e: &Arc<ViewerEntry>) -> Self {
         Self {
             id: e.id,
+            nick: e.nick_ref(),
             os: e.os.lock().unwrap().clone(),
             browser: e.browser_ref(),
             addr: e.addr.clone(),

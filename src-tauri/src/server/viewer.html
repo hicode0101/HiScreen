@@ -60,6 +60,20 @@
   .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: #6e6e6e; flex-shrink: 0; }
   .pill.live .dot { background: var(--ok); box-shadow: 0 0 6px rgba(108, 203, 95, 0.8); }
   .pill.live { color: var(--text); }
+  /* nickname input: quiet pill on the right of the header */
+  #nick {
+    width: 128px;
+    padding: 5px 12px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12.5px;
+    outline: none;
+  }
+  #nick:focus { border-color: var(--accent); }
+  #nick::placeholder { color: var(--text-dim); }
 
   /* ---------- stage ---------- */
   #stage {
@@ -284,6 +298,7 @@
     #volume { width: 70px; }
     .stat.opt { display: none; }
     .level-track { width: 46px; }
+    #nick { width: 92px; }
   }
 </style>
 </head>
@@ -302,6 +317,8 @@
       <span class="dot"></span>
       <span id="pill-text">—</span>
     </div>
+    <input id="nick" type="text" autocomplete="off" autocapitalize="off"
+           spellcheck="false" maxlength="12" placeholder="昵称" title="昵称" />
   </header>
 
   <div id="stage">
@@ -372,6 +389,8 @@
       pwBanned: "错误次数过多，IP 已被锁定，请 {n} 分钟后再试",
       kickBanned: "您已被主持人断开连接，请 {n} 分钟后重新连接",
       kickTitle: "暂时无法连接",
+      nickPlaceholder: "设置昵称",
+      nickTip: "昵称：仅字母、数字、_ 和 -，最多 12 个字符",
     },
     en: {
       waiting: "Waiting for the host to start sharing…",
@@ -394,6 +413,8 @@
       pwBanned: "Too many failed attempts — this IP is locked, retry in {n} min",
       kickBanned: "Disconnected by the host — you can reconnect in {n} min",
       kickTitle: "Temporarily blocked",
+      nickPlaceholder: "Nickname",
+      nickTip: "Nickname: letters, digits, _ and - only, up to 12 characters",
     },
   };
 
@@ -429,6 +450,52 @@
   // Per-second counters fed to the host's ABR controller via `stats`.
   var statArrived = 0, statDropped = 0, statBytes = 0;
 
+  // ---------- nickname ----------
+  // Set after the connection is up; persisted per viewer and re-sent with
+  // every hello so reconnects keep it. The host enforces the same rules
+  // (1..=12 chars, letters/digits/_/-) — input here is filtered live.
+  var NICK_MAX = 12;
+  var NICK_BAD = /[^A-Za-z0-9_-]/g;
+  var NICK_PREF_KEY = "hiscreen-nick";
+  var nickEl = $("nick");
+  nickEl.placeholder = I18N[LANG].nickPlaceholder;
+  nickEl.title = I18N[LANG].nickTip;
+  var nickSent = "";
+  var nickTimer = null;
+
+  function sanitizeNick(raw) {
+    var clean = raw.replace(NICK_BAD, "");
+    return clean.length > NICK_MAX ? clean.slice(0, NICK_MAX) : clean;
+  }
+  function sendNick(nick) {
+    if (nick === nickSent) return;
+    nickSent = nick;
+    if (!nick || !ws || ws.readyState !== 1) return;
+    ws.send(JSON.stringify({ type: "nick", nick: nick }));
+  }
+  nickEl.addEventListener("input", function () {
+    var clean = sanitizeNick(nickEl.value);
+    if (clean !== nickEl.value) nickEl.value = clean;
+    try { localStorage.setItem(NICK_PREF_KEY, clean); } catch (e) {}
+    clearTimeout(nickTimer);
+    nickTimer = setTimeout(function () { sendNick(clean); }, 400);
+  });
+  nickEl.addEventListener("blur", function () {
+    clearTimeout(nickTimer);
+    sendNick(sanitizeNick(nickEl.value));
+  });
+  nickEl.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      clearTimeout(nickTimer);
+      sendNick(sanitizeNick(nickEl.value));
+      nickEl.blur();
+    }
+  });
+  try {
+    var savedNick = sanitizeNick(localStorage.getItem(NICK_PREF_KEY) || "");
+    if (savedNick) nickEl.value = savedNick;
+  } catch (e) {}
+
   // ---------- websocket ----------
   function connect() {
     var proto = location.protocol === "https:" ? "wss://" : "ws://";
@@ -436,7 +503,7 @@
     ws.binaryType = "arraybuffer";
     ws.onopen = function () {
       connState.textContent = "";
-      ws.send(JSON.stringify({ type: "hello", os: detectOS(), browser: detectBrowser() }));
+      ws.send(JSON.stringify({ type: "hello", os: detectOS(), browser: detectBrowser(), nick: nickEl.value }));
     };
     ws.onmessage = onMessage;
     ws.onclose = function () {
@@ -558,7 +625,7 @@
           bannedUntil = 0;
           // The pre-auth hello was consumed by the gate — identify again so
           // the host list shows OS · browser.
-          ws.send(JSON.stringify({ type: "hello", os: detectOS(), browser: detectBrowser() }));
+          ws.send(JSON.stringify({ type: "hello", os: detectOS(), browser: detectBrowser(), nick: nickEl.value }));
           break;
         case "auth_fail":
           pendingPw = "";

@@ -14,6 +14,17 @@ use tokio::sync::broadcast;
 
 use crate::audio::AudioBus;
 
+/// Nickname rules: 1..=12 characters, letters/digits plus `_` and `-` only.
+/// Enforced server-side (the viewer page filters live, but never trust it).
+pub fn valid_nick(nick: &str) -> bool {
+    let n = nick.chars().count();
+    n >= 1
+        && n <= 12
+        && nick
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 /// First byte of every binary WebSocket frame identifies the payload type.
 pub const FRAME_VIDEO: u8 = 1;
 pub const FRAME_AUDIO: u8 = 2;
@@ -166,6 +177,8 @@ pub struct ViewerEntry {
     pub os: Mutex<String>,
     pub browser: Mutex<String>,
     pub addr: String,
+    /// Viewer-chosen nickname (validated by `valid_nick`); empty = unset.
+    pub nick: Mutex<String>,
     pub audio_on: AtomicBool,
     pub latency_ms: AtomicU32,
     pub since_ms: u64,
@@ -184,6 +197,10 @@ pub struct ViewerEntry {
 impl ViewerEntry {
     pub fn browser_ref(&self) -> String {
         self.browser.lock().unwrap().clone()
+    }
+
+    pub fn nick_ref(&self) -> String {
+        self.nick.lock().unwrap().clone()
     }
 }
 

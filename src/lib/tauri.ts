@@ -24,6 +24,7 @@ export interface DisplayMeta {
 
 export interface ViewerInfo {
   id: number;
+  nick: string;
   os: string;
   browser: string;
   addr: string;

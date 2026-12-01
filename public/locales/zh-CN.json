@@ -37,6 +37,7 @@
   "audience": {
     "title": "观众管理",
     "pageTitle": "观众管理",
+    "nick": "昵称",
     "ip": "IP 地址",
     "ipSortTip": "点击按 IP 地址排序",
     "device": "设备",

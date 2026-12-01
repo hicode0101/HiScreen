@@ -80,6 +80,30 @@ function formatFor(seconds: number): string {
   return `${s}s`;
 }
 
+/** OS detection names (viewer `hello`) → brand icon in the icon registry. */
+function osIcon(os: string): string {
+  const key = os.toLowerCase();
+  if (key.includes("windows")) return "osWindows";
+  if (key.includes("mac")) return "osApple"; // macOS and iOS share the glyph
+  if (key.includes("ios") || key.includes("iphone") || key.includes("ipad"))
+    return "osApple";
+  if (key.includes("android")) return "osAndroid";
+  if (key.includes("chromeos") || key.includes("cros")) return "brChrome";
+  if (key.includes("linux")) return "osLinux";
+  return "display"; // generic monitor for unknown agents
+}
+
+/** Browser detection names → brand icon in the icon registry. */
+function browserIcon(browser: string): string {
+  const key = browser.toLowerCase();
+  if (key.includes("edge")) return "brEdge";
+  if (key.includes("opera") || key.includes("opr")) return "brOpera";
+  if (key.includes("firefox")) return "brFirefox";
+  if (key.includes("safari")) return "brSafari";
+  if (key.includes("chrome") || key.includes("crios")) return "brChrome";
+  return "globe"; // generic web for unknown agents
+}
+
 async function sendNotice(): Promise<void> {
   const text = notice.value.trim();
   if (!text) return;
@@ -118,6 +142,7 @@ async function kick(id: number): Promise<void> {
       <table class="aud-table">
         <thead>
           <tr>
+            <th>{{ t("audience.nick") }}</th>
             <th
               class="ip-col sortable"
               :title="t('audience.ipSortTip')"
@@ -129,7 +154,6 @@ async function kick(id: number): Promise<void> {
               </span>
             </th>
             <th>{{ t("audience.device") }}</th>
-            <th v-if="!props.compact">{{ t("audience.browser") }}</th>
             <th>{{ t("audience.latency") }}</th>
             <th>{{ t("audience.connected") }}</th>
             <th>{{ t("audience.audio") }}</th>
@@ -138,19 +162,31 @@ async function kick(id: number): Promise<void> {
         </thead>
         <tbody>
           <tr v-if="viewers.length === 0">
-            <td :colspan="props.compact ? 5 : 7" class="empty">
+            <td :colspan="props.compact ? 6 : 7" class="empty">
               {{ t("audience.empty") }}
             </td>
           </tr>
           <tr v-for="v in shownViewers" :key="v.id">
+            <td class="nick-cell" :title="v.nick || ''">
+              {{ v.nick || "—" }}
+            </td>
             <td class="mono">{{ v.addr || "—" }}</td>
             <td>
               <div class="device-cell">
-                <Icon name="display" :size="14" />
-                <span>{{ v.os || t("audience.unknown") }}</span>
+                <span
+                  class="brand-badge"
+                  :title="v.os || t('audience.unknown')"
+                >
+                  <Icon :name="osIcon(v.os)" :size="15" />
+                </span>
+                <span
+                  class="brand-badge"
+                  :title="v.browser || t('audience.unknown')"
+                >
+                  <Icon :name="browserIcon(v.browser)" :size="15" />
+                </span>
               </div>
             </td>
-            <td v-if="!props.compact">{{ v.browser || "—" }}</td>
             <td class="mono">{{ v.latencyMs }} ms</td>
             <td class="mono">{{ formatFor(v.connectedForS) }}</td>
             <td>
@@ -308,6 +344,26 @@ async function kick(id: number): Promise<void> {
   display: flex;
   align-items: center;
   gap: 6px;
+  color: var(--text-primary);
+}
+
+.brand-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  cursor: default;
+}
+
+.nick-cell {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
   color: var(--text-primary);
 }
 
