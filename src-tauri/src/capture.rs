@@ -11,17 +11,18 @@ use jpeg_encoder::{ColorType, Encoder};
 use scrap::{Capturer, Display};
 
 use crate::cursor;
-use crate::hub::{DisplayMeta, Hub, LogLevel, FRAME_VIDEO};
+use crate::hub::{DisplayMeta, Hub, LogLevel, FRAME_VIDEO, FRAME_VIDEO_TILES};
+
+/// Tile side length for the dirty-region video encoding; the streamed frame
+/// (after the width cap) is split into a grid of these.
+const TILE: usize = 256;
+/// A full keyframe is forced at this cadence so a viewer that missed tiles
+/// (joined between a cached keyframe and its subscription point) heals.
+const KEYFRAME_INTERVAL: Duration = Duration::from_secs(8);
 
 /// Width cap for the host-side preview thumbnails; the persistent grabber
 /// and the session preview publisher must agree.
 pub const PREVIEW_MAX_WIDTH: u32 = 480;
-/// Width cap for the streamed video itself. 30 full-resolution JPEGs/s
-/// (quality 80: ~0.5–1 MB per 1080p frame, several MB at 4K) exceeds what
-/// typical LAN/Wi-Fi links can carry, so oversized displays are downscaled
-/// before encoding — viewers otherwise starve down to 1–2 fps. Screens at
-/// or below the cap are encoded untouched.
-const STREAM_MAX_WIDTH: u32 = 1920;
 /// The session publishes preview thumbnails at this cadence; mirrors the
 /// frontend preview loop (share.ts PREVIEW_INTERVAL_MS).
 const PREVIEW_PUBLISH_INTERVAL: Duration = Duration::from_secs(2);
@@ -144,6 +145,8 @@ fn capture_session(
     // Publish the first frame right away so the host preview does not sit
     // on the pre-share thumbnail for one interval.
     let mut last_publish = Instant::now() - PREVIEW_PUBLISH_INTERVAL;
+    let mut tiles: Option<TileState> = None;
+    let mut last_keyframe = Instant::now() - KEYFRAME_INTERVAL;
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
@@ -151,7 +154,13 @@ fn capture_session(
         // Pick up live quality / fps changes each iteration. frame() polls
         // with a 0 ms internal timeout (WouldBlock when nothing changed),
         // so pacing below drives both the fps and the stop responsiveness.
-        let frame_dur = Duration::from_millis(1000 / hub.fps.load(Ordering::Relaxed).max(1) as u64);
+        // The ABR ladder ceilings (server/mod.rs) cap the user's settings.
+        let eff_fps = hub
+            .fps
+            .load(Ordering::Relaxed)
+            .min(hub.ladder_fps.load(Ordering::Relaxed))
+            .max(1);
+        let frame_dur = Duration::from_millis(1000 / eff_fps as u64);
         match capturer.frame() {
             Ok(frame) => {
                 if frame.len() < w * h * 4 {
@@ -171,7 +180,30 @@ fn capture_session(
                     } else {
                         &frame[..]
                     };
-                encode_and_broadcast(hub, frame_data, w, h);
+                // Downscale to the effective width cap, then feed the
+                // dirty-tile encoder (a keyframe or a changed-tile batch).
+                let max_w = hub.ladder_max_width.load(Ordering::Relaxed) as usize;
+                let scale = ((w as f32 / max_w as f32).ceil() as usize).max(1);
+                let scaled: Vec<u8>;
+                let (sw, sh, sdata): (usize, usize, &[u8]) = if scale > 1 {
+                    let (dw, dh) = ((w / scale).max(1), (h / scale).max(1));
+                    scaled = downscale_bgra(frame_data, w, h, dw, dh);
+                    (dw, dh, &scaled[..])
+                } else {
+                    (w, h, frame_data)
+                };
+                if tiles
+                    .as_ref()
+                    .map(|t| t.w != sw || t.h != sh)
+                    .unwrap_or(true)
+                {
+                    tiles = Some(TileState::new(sw, sh));
+                    last_keyframe = Instant::now() - KEYFRAME_INTERVAL;
+                }
+                let force_kf = last_keyframe.elapsed() >= KEYFRAME_INTERVAL;
+                if tiles.as_mut().unwrap().update(hub, sdata, sw, sh, force_kf) {
+                    last_keyframe = Instant::now();
+                }
                 maybe_publish_preview(preview, frame_data, w, h, &mut last_publish);
             }
             Err(ref e)
@@ -190,30 +222,173 @@ fn capture_session(
     }
 }
 
-fn encode_and_broadcast(hub: &Hub, frame: &[u8], w: usize, h: usize) {
-    // Downscale oversized captures first; the cursor was already composited
-    // at full res, so it just scales down with the picture.
-    let scale = ((w as f32 / STREAM_MAX_WIDTH as f32).ceil() as usize).max(1);
-    let owned;
-    let (fw, fh, data): (usize, usize, &[u8]) = if scale > 1 {
-        let (dw, dh) = ((w / scale).max(1), (h / scale).max(1));
-        owned = downscale_bgra(frame, w, h, dw, dh);
-        (dw, dh, &owned[..])
-    } else {
-        (w, h, frame)
-    };
-    let quality = hub.quality.load(Ordering::Relaxed).clamp(1, 100) as u8;
-    let mut jpeg = Vec::with_capacity(96 * 1024);
-    let encoder = Encoder::new(&mut jpeg, quality);
-    if encoder.encode(data, fw as u16, fh as u16, ColorType::Bgra).is_err() {
-        return;
+/// Dirty-tile video encoder state: keeps the last streamed frame and, per
+/// frame, emits a `[FRAME_VIDEO_TILES]` batch of JPEG tiles for the regions
+/// that changed — or a full `[FRAME_VIDEO]` keyframe when the frame is new,
+/// resized, unchanged-for-too-long (`force_kf`) or almost everything moved.
+///
+/// Static desktops therefore cost no video bandwidth at all, and small
+/// changes (cursor, text edits) cost a few KB instead of a full frame.
+struct TileState {
+    w: usize,
+    h: usize,
+    tiles_x: usize,
+    tiles_y: usize,
+    /// Last streamed frame (BGRA, streamed resolution) — the diff base.
+    prev: Vec<u8>,
+    /// Scratch buffer for a single tile crop (rows must be contiguous for
+    /// the JPEG encoder).
+    crop: Vec<u8>,
+}
+
+impl TileState {
+    fn new(w: usize, h: usize) -> Self {
+        let mut t = Self {
+            w: 0,
+            h: 0,
+            tiles_x: 0,
+            tiles_y: 0,
+            prev: Vec::new(),
+            crop: Vec::with_capacity(TILE * TILE * 4),
+        };
+        t.regrid(w, h);
+        t
     }
-    let mut msg = Vec::with_capacity(jpeg.len() + 1);
-    msg.push(FRAME_VIDEO);
-    msg.extend_from_slice(&jpeg);
-    // send() fails only when no viewer is connected — that is fine, the host
-    // still keeps capturing so previews and late joiners work.
-    let _ = hub.video.send(Arc::from(msg));
+
+    fn regrid(&mut self, w: usize, h: usize) {
+        self.w = w;
+        self.h = h;
+        self.tiles_x = (w + TILE - 1) / TILE;
+        self.tiles_y = (h + TILE - 1) / TILE;
+        self.prev = vec![0u8; w * h * 4];
+    }
+
+    fn quality(hub: &Hub) -> u8 {
+        hub.quality
+            .load(Ordering::Relaxed)
+            .min(hub.ladder_quality.load(Ordering::Relaxed))
+            .clamp(1, 100) as u8
+    }
+
+    /// Process one streamed frame. Returns true when a keyframe went out.
+    fn update(&mut self, hub: &Hub, cur: &[u8], w: usize, h: usize, force_kf: bool) -> bool {
+        if force_kf || self.w != w || self.h != h {
+            self.regrid(w, h);
+            self.send_keyframe(hub, cur);
+            return true;
+        }
+
+        // Find changed tiles (row-wise memcmp with early exit per row).
+        let mut changed: Vec<(usize, usize)> = Vec::new();
+        for ty in 0..self.tiles_y {
+            for tx in 0..self.tiles_x {
+                let (x0, y0, x1, y1) = self.tile_rect(tx, ty);
+                if self.tile_differs(cur, x0, y0, x1, y1) {
+                    changed.push((tx, ty));
+                }
+            }
+        }
+        if changed.is_empty() {
+            return false;
+        }
+        let total = self.tiles_x * self.tiles_y;
+        if changed.len() == total {
+            // Everything moved (e.g. window dragged over the screen): a
+            // keyframe beats 40 separate tiles.
+            self.send_keyframe(hub, cur);
+            return true;
+        }
+
+        let mut msg = Vec::with_capacity(64 * 1024);
+        msg.push(FRAME_VIDEO_TILES);
+        msg.extend_from_slice(&0u16.to_le_bytes()); // tile count, filled below
+        let quality = Self::quality(hub);
+        let mut sent = 0usize;
+        for &(tx, ty) in &changed {
+            let (x0, y0, x1, y1) = self.tile_rect(tx, ty);
+            self.crop.clear();
+            for y in y0..y1 {
+                let row = (y * w + x0) * 4..(y * w + x1) * 4;
+                self.crop.extend_from_slice(&cur[row]);
+            }
+            let mut jpeg = Vec::with_capacity(32 * 1024);
+            if Encoder::new(&mut jpeg, quality)
+                .encode(
+                    &self.crop,
+                    (x1 - x0) as u16,
+                    (y1 - y0) as u16,
+                    ColorType::Bgra,
+                )
+                .is_err()
+            {
+                // Encode failure: leave prev untouched for this tile so the
+                // next diff still sees it as changed and retries.
+                continue;
+            }
+            let idx = (ty * self.tiles_x + tx) as u16;
+            msg.extend_from_slice(&idx.to_le_bytes());
+            msg.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+            msg.extend_from_slice(&jpeg);
+            self.copy_tile_to_prev(cur, x0, y0, x1, y1);
+            sent += 1;
+        }
+        if sent == 0 {
+            return false;
+        }
+        msg[1..3].copy_from_slice(&(sent as u16).to_le_bytes());
+        let _ = hub.video.send(Arc::from(msg));
+        hub.frames_sent.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    fn tile_rect(&self, tx: usize, ty: usize) -> (usize, usize, usize, usize) {
+        let x0 = tx * TILE;
+        let y0 = ty * TILE;
+        (
+            x0,
+            y0,
+            (x0 + TILE).min(self.w),
+            (y0 + TILE).min(self.h),
+        )
+    }
+
+    fn tile_differs(&self, cur: &[u8], x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
+        for y in y0..y1 {
+            let row = (y * self.w + x0) * 4..(y * self.w + x1) * 4;
+            if self.prev[row.clone()] != cur[row] {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn copy_tile_to_prev(&mut self, cur: &[u8], x0: usize, y0: usize, x1: usize, y1: usize) {
+        for y in y0..y1 {
+            let row = (y * self.w + x0) * 4..(y * self.w + x1) * 4;
+            self.prev[row.clone()].copy_from_slice(&cur[row]);
+        }
+    }
+
+    /// Encode the whole streamed frame as a keyframe, broadcast it and
+    /// refresh the cache that late joiners are seeded from.
+    fn send_keyframe(&mut self, hub: &Hub, cur: &[u8]) {
+        let mut jpeg = Vec::with_capacity(96 * 1024);
+        if Encoder::new(&mut jpeg, Self::quality(hub))
+            .encode(cur, self.w as u16, self.h as u16, ColorType::Bgra)
+            .is_err()
+        {
+            return;
+        }
+        self.prev.clear();
+        self.prev.extend_from_slice(cur);
+        let mut msg = Vec::with_capacity(jpeg.len() + 1);
+        msg.push(FRAME_VIDEO);
+        msg.extend_from_slice(&jpeg);
+        let arc: Arc<[u8]> = Arc::from(msg);
+        *hub.last_keyframe.lock().unwrap() = Some(arc.clone());
+        let _ = hub.video.send(arc);
+        hub.frames_sent.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Publish a downscaled preview thumbnail from the live capture session (at

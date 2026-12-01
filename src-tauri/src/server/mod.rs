@@ -7,7 +7,7 @@
 //! - `GET /health` — trivial liveness probe.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,13 +16,16 @@ use axum::extract::{ConnectInfo, State};
 use axum::response::Html;
 use axum::routing::get;
 use axum::Router;
+use axum::serve::ListenerExt;
 use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
-use crate::hub::{now_ms, Hub, LogLevel, PwFail, ViewerEntry, PW_BAN_DURATION, PW_MAX_FAILS};
+use crate::hub::{
+    now_ms, Hub, LogLevel, PwFail, ViewerEntry, PW_BAN_DURATION, PW_MAX_FAILS, STREAM_MAX_WIDTH,
+};
 
 const VIEWER_HTML: &str = include_str!("viewer.html");
 
@@ -79,7 +82,12 @@ pub fn start(hub: Arc<Hub>, port: u16) -> Result<ServerHandle, String> {
                     .route("/ws", get(ws_route))
                     .with_state(hub2.clone());
                 axum::serve(
-                    listener,
+                    // TCP_NODELAY on every connection: media frames must
+                    // not sit in Nagle-sized batches (20 ms audio chunks
+                    // and tile updates are latency-critical).
+                    listener.tap_io(|tcp| {
+                        let _ = tcp.set_nodelay(true);
+                    }),
                     app.into_make_service_with_connect_info::<SocketAddr>(),
                 )
                 .with_graceful_shutdown(async {
@@ -104,6 +112,132 @@ pub fn start(hub: Arc<Hub>, port: u16) -> Result<ServerHandle, String> {
         Ok(Err(e)) => Err(e),
         Err(_) => Err("服务任务意外退出".into()),
     }
+}
+
+/// ABR quality-ladder table: `(fps, quality, max_width)` ceilings per level.
+/// L0 is unconstrained (the user's config applies as-is); each lower level
+/// trades smoothness/detail for bandwidth so weak links keep flowing.
+const LADDER: [(u32, u32, u32); 5] = [
+    (60, 100, STREAM_MAX_WIDTH),
+    (20, 65, STREAM_MAX_WIDTH),
+    (15, 50, 1600),
+    (10, 40, 1280),
+    (8, 35, 960),
+];
+
+/// Window (seconds) between ABR evaluations; a downgrade needs this many
+/// consecutive bad windows, an upgrade more (hysteresis against flapping).
+const ABR_TICK: u64 = 2;
+const ABR_DOWN_AFTER: u32 = 2;
+const ABR_UP_AFTER: u32 = 4;
+
+/// Adaptive bitrate controller: watches the viewers' reported counters
+/// (arrived/painted/bytes) plus server-side broadcast lag, and steps the
+/// quality ladder so a weak link keeps flowing instead of starving. Purely
+/// reactive: screens that barely change never trigger a downgrade. Spawned
+/// once at app start (not per server start) so restarts can't stack copies.
+pub async fn abr_controller(hub: Arc<Hub>) {
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct Sample {
+        arrived: u32,
+        painted: u32,
+        bytes: u64,
+        lagged: u32,
+        frames: u32,
+    }
+
+    let mut prev: HashMap<usize, Sample> = HashMap::new();
+    let mut level = 0usize;
+    let mut good = 0u32;
+    let mut bad = 0u32;
+    let mut tick = tokio::time::interval(Duration::from_secs(ABR_TICK));
+
+    loop {
+        tick.tick().await;
+
+        let frames_now = hub.frames_sent.load(Ordering::Relaxed);
+        let viewers = hub.viewers.lock().unwrap().clone();
+        let mut unhealthy = false;
+        let mut win_bytes = 0u64;
+        for v in &viewers {
+            let s = Sample {
+                arrived: v.arrived_total.load(Ordering::Relaxed),
+                painted: v.painted_total.load(Ordering::Relaxed),
+                bytes: v.bytes_total.load(Ordering::Relaxed),
+                lagged: v.lagged_total.load(Ordering::Relaxed),
+                frames: frames_now,
+            };
+            let last = prev.entry(v.id).or_default();
+            let d_arrived = s.arrived.saturating_sub(last.arrived);
+            let d_painted = s.painted.saturating_sub(last.painted);
+            let d_lagged = s.lagged.saturating_sub(last.lagged);
+            let d_frames = s.frames.saturating_sub(last.frames);
+            win_bytes += s.bytes.saturating_sub(last.bytes);
+            *last = s;
+
+            // Health checks only matter while content is actually flowing
+            // (≥5 encoded video messages per second).
+            if d_frames >= ABR_TICK as u32 * 5 {
+                let sent_fps = d_frames / ABR_TICK as u32;
+                let arrived_fps = d_arrived / ABR_TICK as u32;
+                let painted_fps = d_painted / ABR_TICK as u32;
+                // Server skipped frames for this viewer (link saturated).
+                if d_lagged > 2 {
+                    unhealthy = true;
+                }
+                // The link cannot carry what we produce.
+                if arrived_fps * 10 < sent_fps * 7 {
+                    unhealthy = true;
+                }
+                // The viewer cannot decode what it receives (drops build).
+                if arrived_fps >= 5 && painted_fps * 10 < arrived_fps * 7 {
+                    unhealthy = true;
+                }
+            }
+        }
+        let ids: std::collections::HashSet<usize> = viewers.iter().map(|v| v.id).collect();
+        prev.retain(|id, _| ids.contains(id));
+
+        if unhealthy {
+            good = 0;
+            bad += 1;
+            if bad >= ABR_DOWN_AFTER {
+                if level + 1 < LADDER.len() {
+                    level += 1;
+                    apply_ladder(&hub, level, win_bytes);
+                }
+                bad = 0;
+            }
+        } else {
+            bad = 0;
+            good += 1;
+            if good >= ABR_UP_AFTER && level > 0 {
+                level -= 1;
+                good = 0;
+                apply_ladder(&hub, level, win_bytes);
+            }
+        }
+    }
+}
+
+/// Write the ladder level's ceilings into the hub (the capture loop reads
+/// min(user, ladder) at the point of use) and log the change. `win_bytes`
+/// is the bytes the viewers received during the last window, included in
+/// the log line so the host can see the measured link throughput.
+fn apply_ladder(hub: &Hub, level: usize, win_bytes: u64) {
+    let (fps, quality, max_width) = LADDER[level];
+    hub.ladder_fps.store(fps, Ordering::Relaxed);
+    hub.ladder_quality.store(quality, Ordering::Relaxed);
+    hub.ladder_max_width.store(max_width, Ordering::Relaxed);
+    let mbps = (win_bytes as f64 / ABR_TICK as f64) * 8.0 / 1e6;
+    hub.log(
+        LogLevel::Info,
+        format!(
+            "自适应画质 L{level}: ≤{fps}fps, 质量≤{quality}, 宽≤{max_width}px (实测带宽 {mbps:.1} Mbps)"
+        ),
+    );
 }
 
 /// Best-effort local address discovery via the default route (no packets
@@ -205,6 +339,11 @@ async fn viewer_socket(socket: WebSocket, hub: Arc<Hub>, ip: IpAddr) {
         audio_on: AtomicBool::new(true),
         latency_ms: AtomicU32::new(0),
         since_ms: now_ms(),
+        arrived_total: AtomicU32::new(0),
+        painted_total: AtomicU32::new(0),
+        dropped_total: AtomicU32::new(0),
+        bytes_total: AtomicU64::new(0),
+        lagged_total: AtomicU32::new(0),
         kick: kick_tx,
     });
     hub.viewers.lock().unwrap().push(entry.clone());
@@ -221,6 +360,19 @@ async fn viewer_socket(socket: WebSocket, hub: Arc<Hub>, ip: IpAddr) {
     {
         remove_viewer(&hub, &entry);
         return;
+    }
+    // Seed a mid-session joiner with the newest keyframe. The broadcast
+    // subscription above already buffers every tile update from this moment,
+    // and those reconstruct on top of the keyframe state — so the joiner's
+    // picture is complete even if the desktop never changes again.
+    if hub.share.lock().unwrap().sharing {
+        let kf = hub.last_keyframe.lock().unwrap().clone();
+        if let Some(kf) = kf {
+            if sink.send(Message::Binary(Bytes::from_owner(kf))).await.is_err() {
+                remove_viewer(&hub, &entry);
+                return;
+            }
+        }
     }
 
     let mut ping = tokio::time::interval(Duration::from_secs(2));
@@ -249,7 +401,10 @@ async fn viewer_socket(socket: WebSocket, hub: Arc<Hub>, ip: IpAddr) {
                     Ok(f) => {
                         if sink.send(Message::Binary(Bytes::from_owner(f))).await.is_err() { break }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        entry.lagged_total.fetch_add(n.min(9_999) as u32, Ordering::Relaxed);
+                        continue;
+                    }
                     Err(_) => break,
                 }
             }
@@ -258,7 +413,10 @@ async fn viewer_socket(socket: WebSocket, hub: Arc<Hub>, ip: IpAddr) {
                     Ok(c) => {
                         if sink.send(Message::Binary(Bytes::from_owner(c))).await.is_err() { break }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        entry.lagged_total.fetch_add(n.min(9_999) as u32, Ordering::Relaxed);
+                        continue;
+                    }
                     Err(_) => break,
                 }
             }
@@ -426,6 +584,19 @@ fn handle_control(
             }
             if let Some(a) = v.get("audio").and_then(|x| x.as_bool()) {
                 entry.audio_on.store(a, Ordering::Relaxed);
+            }
+            // Per-second viewer deltas accumulate into the ABR counters.
+            if let Some(n) = v.get("arrived").and_then(|x| x.as_u64()) {
+                entry.arrived_total.fetch_add(n.min(9_999) as u32, Ordering::Relaxed);
+            }
+            if let Some(n) = v.get("painted").and_then(|x| x.as_u64()) {
+                entry.painted_total.fetch_add(n.min(9_999) as u32, Ordering::Relaxed);
+            }
+            if let Some(n) = v.get("dropped").and_then(|x| x.as_u64()) {
+                entry.dropped_total.fetch_add(n.min(9_999) as u32, Ordering::Relaxed);
+            }
+            if let Some(n) = v.get("bytes").and_then(|x| x.as_u64()) {
+                entry.bytes_total.fetch_add(n.min(9_999_999), Ordering::Relaxed);
             }
         }
         _ => {}

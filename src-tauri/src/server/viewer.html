@@ -426,6 +426,8 @@
   var volume = 0.8;
   var rtt = null;
   var frameCount = 0;
+  // Per-second counters fed to the host's ABR controller via `stats`.
+  var statArrived = 0, statDropped = 0, statBytes = 0;
 
   // ---------- websocket ----------
   function connect() {
@@ -583,60 +585,129 @@
     // binary media frame: [type][payload]
     if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength < 1) return;
     var arr = new Uint8Array(ev.data);
-    if (arr[0] === 1) drawFrame(arr.subarray(1));
-    else if (arr[0] === 2) playChunk(decodePcm16(arr.subarray(1)));
+    statBytes += arr.byteLength;
+    if (arr[0] === 1) {
+      statArrived++;
+      onVideo(1, arr.subarray(1));
+    } else if (arr[0] === 2) {
+      playChunk(decodeAdpcm(arr.subarray(1)));
+    } else if (arr[0] === 3) {
+      statArrived++;
+      onVideo(3, parseTiles(arr));
+    }
   }
 
-  // Reinterpret little-endian i16 bytes as an Int16Array.
-  function decodePcm16(bytes) {
-    var n = bytes.length & ~1;
-    var buf = new ArrayBuffer(n);
-    new Uint8Array(buf).set(bytes.subarray(0, n));
-    return new Int16Array(buf);
+  // ---------- audio: IMA ADPCM decode ----------
+  // Wire format (host: adpcm.rs): [pred i16 LE][step idx u8][0 u8][nibbles],
+  // 4:1 over PCM. The header resyncs decoders that joined mid-stream.
+  var ADPCM_STEP = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,61,67,74,82,91,101,112,125,139,154,171,190,210,232,257,285,314,347,383,422,465,512,563,619,682,749,824,907,997,1096,1205,1325,1457,1602,1761,1936,2129,2341,2574,2831,3113,3423,3765,4141,4554,5009,5509,6059,6664,7330,8062,8868,9754,10729,11801,12980,14277,15704,17274,19001,20900,22989,25287,27815,30596,33655,37020,40721,44793,49272,54199,59618,65579];
+  var ADPCM_IDX = [-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8];
+  function decodeAdpcm(bytes) {
+    if (bytes.length < 5) return new Int16Array(0);
+    var pred = ((bytes[0] | (bytes[1] << 8)) << 16) >> 16; // sign-extend
+    var idx = bytes[2];
+    var n = (bytes.length - 4) * 2;
+    var out = new Int16Array(n), pos = 0;
+    for (var i = 4; i < bytes.length; i++) {
+      var b = bytes[i];
+      for (var s = 0; s < 2 && pos < n; s++) {
+        var nib = s === 0 ? (b & 15) : (b >> 4);
+        var step = ADPCM_STEP[idx];
+        var diff = step >> 3;
+        if (nib & 4) diff += step;
+        if (nib & 2) diff += step >> 1;
+        if (nib & 1) diff += step >> 2;
+        if (nib & 8) pred -= diff; else pred += diff;
+        pred = Math.max(-32768, Math.min(32767, pred));
+        idx = Math.max(0, Math.min(ADPCM_STEP.length - 1, idx + ADPCM_IDX[nib & 7]));
+        out[pos++] = pred;
+      }
+    }
+    return out;
   }
 
   // ---------- video ----------
-  // Newest-frame-wins decoding: an arriving frame replaces any still-pending
-  // one and only the latest is decoded. A slow link or slow machine drops
-  // stale frames instead of stacking a growing backlog, so the picture stays
-  // as fresh as the connection allows and latency never accumulates.
-  // createImageBitmap keeps the JPEG decode off the main thread (with an
-  // Image fallback for older engines).
-  var pendingFrame = null, decoding = false;
-  function drawFrame(bytes) {
-    pendingFrame = bytes;
-    pumpFrame();
+  // Keyframe + dirty-tile pipeline. Updates arrive in order: [1] full-frame
+  // keyframe JPEGs and [3] batches of changed-tile JPEGs (host-side diff).
+  // A newer keyframe supersedes everything still queued; tile batches must
+  // ALL be applied (they are deltas), strictly in arrival order. One decode
+  // chain drains the queue, so a slow machine drops superseded keyframes
+  // instead of building backlog, and latency never accumulates.
+  // createImageBitmap keeps JPEG decode off the main thread (Image fallback
+  // for older engines).
+  var TILE = 256; // matches the host-side tile grid
+  var pendingVideo = [], pumping = false;
+
+  function onVideo(kind, payload) {
+    if (kind === 1) {
+      if (pendingVideo.length) statDropped += pendingVideo.length;
+      pendingVideo = [{ kf: payload }];
+    } else {
+      pendingVideo.push({ tiles: payload });
+    }
+    pumpVideo();
   }
-  function pumpFrame() {
-    if (decoding || !pendingFrame) return;
-    var bytes = pendingFrame;
-    pendingFrame = null;
-    var blob = new Blob([bytes], { type: "image/jpeg" });
+
+  function pumpVideo() {
+    if (pumping || !pendingVideo.length) return;
+    pumping = true;
+    var item = pendingVideo.shift();
+    var done = function () {
+      frameCount++; // "FPS" counts applied updates (keyframes + tile batches)
+      pumping = false;
+      pumpVideo();
+    };
+    if (item.kf) {
+      var blob = new Blob([item.kf], { type: "image/jpeg" });
+      if (typeof createImageBitmap === "function") {
+        createImageBitmap(blob).then(function (bmp) {
+          paint(bmp.width, bmp.height, function () { ctx.drawImage(bmp, 0, 0); });
+          bmp.close();
+          done();
+        }, done);
+      } else {
+        var url = URL.createObjectURL(blob);
+        var img = new Image();
+        img.onload = function () {
+          paint(img.naturalWidth, img.naturalHeight, function () { ctx.drawImage(img, 0, 0); });
+          URL.revokeObjectURL(url);
+          done();
+        };
+        img.onerror = function () { URL.revokeObjectURL(url); done(); };
+        img.src = url;
+      }
+    } else {
+      applyTiles(item.tiles, 0, done);
+    }
+  }
+
+  function applyTiles(tiles, i, done) {
+    if (i >= tiles.length) { done(); return; }
+    if (!canvas.width) { done(); return; } // no keyframe sized the canvas yet
+    var t = tiles[i];
+    var tw = Math.ceil(canvas.width / TILE);
+    var x = (t.idx % tw) * TILE, y = Math.floor(t.idx / tw) * TILE;
+    var blob = new Blob([t.jpeg], { type: "image/jpeg" });
+    var next = function () { applyTiles(tiles, i + 1, done); };
     if (typeof createImageBitmap === "function") {
-      decoding = true;
       createImageBitmap(blob).then(function (bmp) {
-        paint(bmp.width, bmp.height, function () { ctx.drawImage(bmp, 0, 0); });
+        ctx.drawImage(bmp, x, y);
         bmp.close();
-        decoding = false;
-        pumpFrame();
-      }, function () {
-        decoding = false;
-        pumpFrame();
-      });
+        next();
+      }, next);
     } else {
       var url = URL.createObjectURL(blob);
       var img = new Image();
-      decoding = true;
       img.onload = function () {
-        paint(img.naturalWidth, img.naturalHeight, function () { ctx.drawImage(img, 0, 0); });
+        ctx.drawImage(img, x, y);
         URL.revokeObjectURL(url);
-        decoding = false;
-        pumpFrame();
+        next();
       };
-      img.onerror = function () { URL.revokeObjectURL(url); decoding = false; pumpFrame(); };
+      img.onerror = function () { URL.revokeObjectURL(url); next(); };
       img.src = url;
     }
   }
+
   function paint(w, h, draw) {
     if (canvas.width !== w || canvas.height !== h) {
       canvas.width = w;
@@ -645,7 +716,22 @@
       applyRotation(); // the fit-scale depends on the intrinsic size
     }
     draw();
-    frameCount++;
+  }
+
+  // Parse `[count u16 LE][idx u16 LE][len u32 LE][jpeg]...`; malformed
+  // lengths stop the parse (the next keyframe heals any missing tile).
+  function parseTiles(arr) {
+    var view = new DataView(arr.buffer, arr.byteOffset, arr.byteLength);
+    var count = view.getUint16(1, true);
+    var tiles = [], off = 3;
+    for (var i = 0; i < count && off + 6 <= arr.length; i++) {
+      var idx = view.getUint16(off, true);
+      var len = view.getUint32(off + 2, true);
+      if (off + 6 + len > arr.length) break;
+      tiles.push({ idx: idx, jpeg: arr.subarray(off + 6, off + 6 + len) });
+      off += 6 + len;
+    }
+    return tiles;
   }
 
   // ---------- audio ----------
@@ -820,11 +906,17 @@
       ws.send(JSON.stringify({
         type: "stats",
         latency: rtt || 0,
-        fps: sent,
+        fps: sent, // painted updates — the ABR signal
         audio: !muted && !!audioCtx,
+        arrived: statArrived,
+        dropped: statDropped,
+        bytes: statBytes,
       }));
       ws.send(JSON.stringify({ type: "ping", t: Date.now() }));
     }
+    statArrived = 0;
+    statDropped = 0;
+    statBytes = 0;
   }, 1000);
 
   // ---------- pill / waiting ----------

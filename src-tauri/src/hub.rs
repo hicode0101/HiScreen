@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,6 +17,14 @@ use crate::audio::AudioBus;
 /// First byte of every binary WebSocket frame identifies the payload type.
 pub const FRAME_VIDEO: u8 = 1;
 pub const FRAME_AUDIO: u8 = 2;
+/// Batch of changed-tile JPEGs relative to the previous frame.
+pub const FRAME_VIDEO_TILES: u8 = 3;
+
+/// Width cap for the streamed video. 30 full-resolution JPEGs/s (quality 80:
+/// ~0.5–1 MB per 1080p frame, several MB at 4K) exceed what typical LAN/Wi-Fi
+/// links carry, so oversized displays are downscaled before encoding. The
+/// ABR controller may lower this further through `ladder_max_width`.
+pub const STREAM_MAX_WIDTH: u32 = 1920;
 
 /// Wrong-password attempts per IP before it is locked out temporarily.
 pub const PW_MAX_FAILS: u32 = 5;
@@ -161,6 +169,14 @@ pub struct ViewerEntry {
     pub audio_on: AtomicBool,
     pub latency_ms: AtomicU32,
     pub since_ms: u64,
+    /// Cumulative viewer-reported counters, accumulated from the per-second
+    /// `stats` messages. The ABR controller samples them into per-tick rates.
+    pub arrived_total: AtomicU32,
+    pub painted_total: AtomicU32,
+    pub dropped_total: AtomicU32,
+    pub bytes_total: AtomicU64,
+    /// Frames this viewer's broadcast subscription skipped (channel lag).
+    pub lagged_total: AtomicU32,
     /// Dropping the receiving half of this channel closes the viewer's socket.
     pub kick: tokio::sync::mpsc::UnboundedSender<()>,
 }
@@ -215,6 +231,19 @@ pub struct Hub {
     pub kick_bans: Mutex<BanList>,
     pub fps: AtomicU32,
     pub quality: AtomicU32,
+    /// Latest full-frame keyframe message ([FRAME_VIDEO][jpeg]) for viewers
+    /// that join mid-session: it is sent right after the meta, then the
+    /// following tile updates reconstruct on top of it. Refreshed on every
+    /// emitted keyframe (session start, size change, periodic, full-screen).
+    pub last_keyframe: Mutex<Option<Arc<[u8]>>>,
+    /// ABR ladder ceilings, written by the controller task. The effective
+    /// stream parameters are min(user setting, ladder value) read at the
+    /// point of use, so the UI sliders keep working at every level.
+    pub ladder_fps: AtomicU32,
+    pub ladder_quality: AtomicU32,
+    pub ladder_max_width: AtomicU32,
+    /// Cumulative count of encoded video messages (keyframes + tile batches).
+    pub frames_sent: AtomicU32,
 }
 
 pub fn now_ms() -> u64 {
@@ -252,6 +281,11 @@ impl Hub {
             kick_bans: Mutex::new(BanList::new()),
             fps: AtomicU32::new(fps),
             quality: AtomicU32::new(quality),
+            last_keyframe: Mutex::new(None),
+            ladder_fps: AtomicU32::new(60), // unconstrained until ABR lowers it
+            ladder_quality: AtomicU32::new(100),
+            ladder_max_width: AtomicU32::new(STREAM_MAX_WIDTH),
+            frames_sent: AtomicU32::new(0),
         }
     }
 

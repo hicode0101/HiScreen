@@ -2,6 +2,7 @@
 // intentionally PascalCase to match the product name.
 #![allow(non_snake_case)]
 
+pub mod adpcm;
 pub mod audio;
 pub mod capture;
 pub mod commands;
@@ -63,6 +64,9 @@ pub fn run() {
             // The mixer pacer idles until mic mixing (mic_on) is enabled; it
             // owns the audio broadcast so system + mic never double-send.
             audio::start_mixer(hub.clone());
+            // The ABR ladder controller runs for the whole app lifetime and
+            // reacts to the viewers' per-second stats reports.
+            tauri::async_runtime::spawn(server::abr_controller(hub.clone()));
             // The mic always starts OFF: enabling it is a session-only choice
             // (update_mic_params), never restored from the config file.
             hub.log(LogLevel::Info, "HiScreen 已启动");

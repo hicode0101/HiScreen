@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::adpcm::AdpcmState;
 use crate::hub::{Hub, LogLevel, FRAME_AUDIO};
 
 #[cfg(unix)]
@@ -60,6 +61,9 @@ pub(crate) struct AudioFeed {
     buf_pos: f64,
     /// Resampled 48 kHz mono samples, emitted one 20 ms chunk at a time.
     chunk: Vec<f32>,
+    /// ADPCM encoder state; persists across chunks so each chunk header
+    /// carries a valid resync point for viewers joining mid-stream.
+    adpcm: AdpcmState,
 }
 
 impl AudioFeed {
@@ -71,6 +75,7 @@ impl AudioFeed {
             buf: Vec::new(),
             buf_pos: 0.0,
             chunk: Vec::with_capacity(CHUNK),
+            adpcm: AdpcmState::default(),
         }
     }
 
@@ -121,12 +126,7 @@ impl AudioFeed {
         if !self.hub.audio_on.load(Ordering::Relaxed) {
             return;
         }
-        let mut msg = Vec::with_capacity(CHUNK * 2 + 1);
-        msg.push(FRAME_AUDIO);
-        for s in &self.chunk {
-            msg.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
-        }
-        let _ = self.hub.audio.send(Arc::from(msg));
+        broadcast_adpcm(&self.hub, &mut self.adpcm, &self.chunk);
     }
 
     /// Mic chunk: apply the UI volume, update the dB meter, feed the bus.
@@ -237,6 +237,24 @@ pub fn start(hub: Arc<Hub>) -> AudioHandle {
     }
 }
 
+/// Encode a finished 20 ms f32 chunk to IMA ADPCM and broadcast it. Both the
+/// legacy direct path and the mixer pacer go through here so the wire format
+/// is identical: 4:1 over 16-bit PCM, each chunk self-describing via its
+/// predictor/step header so viewers can join mid-stream.
+fn broadcast_adpcm(hub: &Hub, adpcm: &mut AdpcmState, chunk: &[f32]) {
+    if chunk.is_empty() {
+        return;
+    }
+    let mut msg = Vec::with_capacity(5 + chunk.len() / 2);
+    msg.push(FRAME_AUDIO);
+    let mut scratch = Vec::with_capacity(chunk.len());
+    for s in chunk {
+        scratch.push((s * 32767.0) as i16); // float→int casts saturate
+    }
+    adpcm.encode_chunk(&scratch, &mut msg);
+    let _ = hub.audio.send(Arc::from(msg));
+}
+
 /// Spawn the 20 ms mixer pacer. It lives for the whole app run and idles
 /// (a sleeping loop) while mic mixing is off — the legacy single-source path
 /// broadcasts straight from its capture thread instead. While mic mixing is
@@ -246,6 +264,7 @@ pub fn start_mixer(hub: Arc<Hub>) {
     thread::Builder::new()
         .name("hiscreen-mix".into())
         .spawn(move || {
+            let mut adpcm = AdpcmState::default();
             let mut next = Instant::now();
             loop {
                 next += Duration::from_millis(20);
@@ -255,13 +274,13 @@ pub fn start_mixer(hub: Arc<Hub>) {
                 } else {
                     next = now; // fell behind: resync instead of bursting
                 }
-                mix_tick(&hub);
+                mix_tick(&hub, &mut adpcm);
             }
         })
         .expect("spawn mixer thread");
 }
 
-fn mix_tick(hub: &Hub) {
+fn mix_tick(hub: &Hub, adpcm: &mut AdpcmState) {
     if !hub.mic_on.load(Ordering::Relaxed) {
         return;
     }
@@ -282,15 +301,13 @@ fn mix_tick(hub: &Hub) {
     if sys.is_empty() && mic.is_empty() {
         return;
     }
-    let mut msg = Vec::with_capacity(CHUNK * 2 + 1);
-    msg.push(FRAME_AUDIO);
+    let mut mixed = Vec::with_capacity(CHUNK);
     for i in 0..CHUNK {
         let a = sys.get(i).copied().unwrap_or(0.0);
         let b = mic.get(i).copied().unwrap_or(0.0);
-        let s = (a + b).clamp(-1.0, 1.0);
-        msg.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
+        mixed.push((a + b).clamp(-1.0, 1.0));
     }
-    let _ = hub.audio.send(Arc::from(msg));
+    broadcast_adpcm(hub, adpcm, &mixed);
 }
 
 // ---------------------------------------------------------------- Windows
