@@ -1,0 +1,239 @@
+<div align="center">
+
+# HiScreen
+
+**A LAN screen-sharing tool built with Rust + Tauri 2 + Vue 3**
+
+[简体中文](README.md) | [English](README_EN.md)
+
+Host picks any display to share · Viewers watch from a browser via QR code · System audio / microphone sync · Live text chat · Adaptive quality · Audience management · Connection password · Cross-platform (Windows / macOS / Linux)
+
+![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)
+![Tauri](https://img.shields.io/badge/2.x-24C8D8?logo=tauri&logoColor=white)
+![Vue](https://img.shields.io/badge/Vue-3.x-4FC08D?logo=vue.js&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)
+![Vite](https://img.shields.io/badge/Vite-7.x-646CFF?logo=vite&logoColor=white)
+![Naive UI](https://img.shields.io/badge/Naive_UI-2.x-18A058)
+
+</div>
+
+<div align="center">
+
+## Screenshots
+
+**Host app** (pick a display · live preview · address / QR code)
+
+![Host interface](docs/screenshots/HiScreen-1.png)
+
+**Viewer page** (open `http://host-ip:7870` in a browser — no client install needed)
+
+![Viewer interface](docs/screenshots/HiScreen-2.png)
+
+</div>
+
+---
+
+## Introduction
+
+HiScreen is a LAN screen-sharing application: the host runs the program, selects a display and clicks "Start Sharing", then any device on the same LAN (phone / tablet / computer) can watch the screen and listen to the audio (system sound / microphone) in real time by opening `http://host-ip:7870` in a browser — no client installation required.
+
+## ✨ Features
+
+**Screen sharing**
+
+- 🖥️ **Multi-display selection**: enumerates all physical displays (resolution / primary flag); pick any one to share and switch live during a session
+- 🌐 **Watch in a browser**: the viewer page is fully self-contained (HTTP + WebSocket), streaming JPEG video frames + PCM audio, with automatic reconnect
+- 🎚️ **Adaptive quality (ABR)**: a 5-step quality ladder on the server (fps / JPEG quality / resolution cap) automatically shifts up and down based on each viewer's actual arrival and paint rates (with hysteresis to prevent flip-flopping); level changes apply instantly and are broadcast to viewer pages — no restart needed
+- 🔊 **System audio sharing**: Windows captures loopback audio via WASAPI; macOS / Linux prefer the PulseAudio/PipeWire monitor source (falls back to the microphone)
+- 🎙️ **Microphone sharing**: enable the mic on the "Video & Quality" page (off by default, session-level — always off on startup), pick a device (dropdown + refresh), adjust volume (0–200%), monitor with a live green→yellow→red level bar; when enabled it is mixed with system audio into one stream
+- 🎛️ **Adjustable quality**: JPEG quality (10–100%) and target frame rate (10–60 FPS) take effect in real time — no share restart
+- 🖱️ **Cursor sharing**: toggleable mouse-cursor overlay (composited into video frames during Windows capture, so viewers see the cursor)
+- 🖼️ **Host preview**: refreshed every 2 seconds, only while the window is in the foreground (pauses automatically when minimized / unfocused, resumes on return); also refreshes live during sharing (thumbnails come straight from the streaming session and never conflict with capture)
+- 📱 **Scan to watch**: a QR code embedded in the host UI links straight to the viewer page
+
+**Live text chat**
+
+- 💬 **Two-way group chat**: the host-side chat panel and the viewer-page chat box share one message stream, rendered as "xxx says: msg"; a "Welcome xxx to the meeting!" system message is broadcast when a viewer connects
+- 📌 **Floating chat window**: the host can collapse the app window into a 250×350 translucent always-on-top chat window (top-right of the screen, draggable by its header); leaving overlay mode restores the original window size and position — chat keeps flowing and both UIs share the same live list
+- 😊 **Emoji picker**: both host and viewer message inputs have an emoji button; each open of the picker inserts exactly one emoji, then closes automatically
+- 🎨 **Role colors**: the host is shown as "Host" with an amber highlight while viewers keep the theme blue — easy to tell who is who; system messages render centered in gray
+- 🏷️ **Viewer nicknames**: viewers can set a nickname on the web page (only committed on Enter or blur — typing alone does not apply it); the audience list gains a nickname column; first-time setting broadcasts "IP set their nickname to xxx", changes broadcast "xxx (IP) changed their nickname to xxx"
+
+**Viewer experience**
+
+- 📐 **Locked layout**: the viewer page's display area is always sized to the host display's full resolution; on a slow network the resolution drops and upscales proportionally — only sharpness degrades, the layout never jumps around
+- 🐢 **Slow-network banner**: driven directly by the server's ABR level; when the network degrades, a blue banner appears at the top — "Network is slow — video quality lowered automatically"
+- ⛔ **Disconnect banner**: if the server suddenly goes away, connected viewer pages show a red banner (icon + text) at the top and the video area turns gray and dimmed; both recover automatically on reconnect
+- 🔆 **Keep awake**: while the viewer page is in the foreground the device is kept awake (Wake Lock API, with a silent-video fallback for plain-HTTP contexts and automatic retries on failure); switching to another tab releases the lock, switching back re-acquires it — no more screensavers mid-meeting
+- 🔄 **View rotation**: viewers can rotate the picture in 90° steps (auto-rescaled to fill after rotation) for portrait-oriented viewing
+
+**Audience management**
+
+- 👥 **Live audience list**: nickname / OS / browser / latency (RTT) / connection duration / audio state; click the "IP" column header to sort ascending / descending (numeric comparison, click again to restore join order)
+- 📢 **Broadcast notices**: the host sends text notices to every viewer page as a banner, with a configurable duration (5 seconds ~ 60 minutes)
+- 📊 **Audio level bar**: when audio is received, viewer pages show a green→yellow→red dB level bar (numeric value included); can be toggled with one click
+- ⛔ **Disconnect a viewer**: kick any single viewer connection; that IP cannot reconnect for 10 minutes (the viewer page shows the remaining wait time and recovers automatically once it expires)
+
+**Network & operations**
+
+- 🧱 **Manual firewall config**: the app never touches the system firewall; the network-settings page provides guidance to open the port manually if viewers cannot connect
+- 🔒 **Connection password**: enabled on the "Network Settings" page (session-level, off by default — must be re-enabled each launch); enabling it auto-generates a 6-character random password (letters + digits, ambiguous characters excluded); it can be edited (4–6 letters / digits), regenerated, or copied with one click; when enabled, viewers must enter the correct password to connect — 5 wrong attempts lock that IP for 5 minutes, a correct entry resets the counter immediately
+- 📝 **Event log**: service start / viewer join-leave / share state changes are all recorded; clearable
+- ⚙️ **Persistent settings**: port / quality / fps / audio / mic device & volume / auto-start sharing are all saved in `config.json` (the connection password is session state and never written to disk)
+
+**UI (inherited from the scaffold base)**
+
+- 🪟 Frameless Fluent window (custom title bar / sidebar navigation / status bar), light & dark themes, Simplified Chinese / English i18n
+- 💬 Fluent toasts in the bottom-right corner; dialogs share one `DialogCard` base (draggable / resizable)
+
+## 🛠️ Tech stack & implementation
+
+| Layer | Technology |
+|---|---|
+| Desktop shell | Rust, Tauri 2, tauri-plugin-opener |
+| Frontend | Vue 3 `<script setup>`, TypeScript strict, Vite 7, Naive UI 2.x, vue-i18n 11 |
+| Screen capture | scrap 0.5 (Windows DXGI / macOS CoreGraphics / Linux X11) |
+| Video encoding | jpeg-encoder (BGRA → JPEG, adjustable quality) |
+| Audio capture | Windows WASAPI loopback (direct `windows` crate calls); microphone via cpal (all platforms), mixed with system audio in 20 ms slices when enabled |
+| Distribution server | tokio + axum (static HTTP page + bidirectional WebSocket) |
+
+Streaming protocol: WebSocket binary frames with a type byte (`1` = JPEG video, `2` = i16 48 kHz mono PCM audio in 20 ms slices); the control plane uses JSON text frames (meta / quality / notice / ping-pong / stats / chat) plus an auth handshake (need_auth / auth / auth_ok / auth_fail / auth_banned — `auth_banned` carries both the password-failure lockout and the kicked-viewer IP ban, with the remaining seconds). `meta` carries display info, the audio flag and the current ABR level (`abr`); level changes broadcast `{"type":"quality","level":n}`. Chat uses incremental fetching (`chat_since` polling plus server pushes of `chat` / `chat_history` / `chat_err`); system messages are structured `{role:"system", kind, from, ip, text}` and localized client-side.
+
+## 📦 Requirements
+
+| Dependency | Version |
+|---|---|
+| Node.js | ≥ 20.19 (22+ recommended) |
+| Rust | stable (MSVC toolchain required on Windows) |
+| WebView2 | usually preinstalled on Windows 10/11 |
+| Linux runtime | desktop session required (X11; Wayland via XWayland), PulseAudio/PipeWire for audio |
+
+## 🚀 Quick start
+
+```bash
+# 1. Install frontend dependencies
+npm install
+
+# 2. Development mode (first Rust build takes a few minutes; the window opens automatically)
+npm run tauri:dev
+
+# 3. Build installers (NSIS / MSI etc.)
+npm run tauri:build
+```
+
+**Workflow**: start HiScreen → the server listens on `:7870` automatically (port changeable in "Network Settings") → on "Start Sharing", pick a display and click start (auto-share is off by default; edit `autoStart` in `config.json` if wanted) → viewers open the address shown in the UI or scan the QR code (entering the connection password first, if enabled) → chat with the audience from the chat panel (or the floating chat window) as needed.
+
+**Browser-only debugging** (no Tauri window; backend-dependent features degrade automatically):
+
+```bash
+npm run dev        # open http://localhost:1530 in a browser
+```
+
+In dev mode, open `http://localhost:1530/?tauri-mock=1` to inject a mock Tauri environment (`src/dev-mock.ts`) so UI logic such as chat / status can be debugged in a plain browser.
+
+### Windows local build script
+
+Alternatively use `build.bat` for one-click builds (see the comment at the top of the script):
+
+| Command | Description |
+|---|---|
+| `build.bat` | Release installers (NSIS / MSI) |
+| `build.bat dev` | Development mode (hot reload) |
+| `build.bat debug` | Debug build (compiles faster) |
+| `build.bat exe` | Debug exe only (fastest) |
+| `build.bat check` | Frontend typecheck + cargo check quality gate |
+
+### GitHub Actions release automation
+
+Configured in `.github/workflows/release.yml`, triggered two ways:
+
+```bash
+# Option 1: push a v* tag to build all four platforms and publish a Release
+git tag v1.0.0 && git push origin v1.0.0
+
+# Option 2: trigger manually from the Actions page (workflow_dispatch) with a version number
+```
+
+- **Windows x64**: NSIS + MSI installers, plus a single-exe portable zip (unzip and run)
+- **Linux x64**: AppImage + deb (CI installs libasound2-dev and xcb dev libraries for audio / screen-capture linking)
+- **macOS arm64** (Apple Silicon) and **macOS Intel** (cross-compiled on an arm64 runner)
+- The tag defines the version; it is synced into Cargo.toml / package.json before each build
+
+## 📁 Project layout
+
+```
+HiScreen/
+├─ index.html                     # Vite entry HTML
+├─ vite.config.ts                 # Vite config (@ alias, fixed port 1530, locale hot-reload plugin)
+├─ scripts/
+│  ├─ gen-icon.mjs                # pure-JS 1024x1024 source icon generator (display+play, no image assets)
+│  └─ sync-version.mjs            # mirrors Cargo.toml version into package.json (predev/prebuild)
+├─ public/
+│  ├─ favicon.svg
+│  └─ locales/                    # locale packs, one JSON per language
+│     ├─ zh-CN.json
+│     └─ en-US.json
+├─ src/
+│  ├─ main.ts                     # bootstrap: load settings → apply theme → load locale → mount
+│  ├─ App.vue                     # NConfigProvider wiring + title bar / sidebar / six views / status bar skeleton
+│  ├─ components/
+│  │  ├─ TitleBar.vue             # custom title bar
+│  │  ├─ Sidebar.vue              # left navigation (Share / Audience / Network / Video & Quality / Log / About)
+│  │  ├─ ShareView.vue            # main share view (preview / source / address / QR / chat panel / event feed)
+│  │  ├─ ChatPanel.vue            # chat panel (overlay mode / emoji picker / audience badge / system messages)
+│  │  ├─ AudienceView.vue         # full audience-management page (incl. kick)
+│  │  ├─ AudiencePanel.vue        # audience table (nickname column) + broadcast notices (shared by share & audience pages)
+│  │  ├─ NetworkView.vue          # network settings (port / address list / connection password / firewall guidance)
+│  │  ├─ QualityView.vue          # full video & quality page
+│  │  ├─ QualityControls.vue      # quality / fps / audio / cursor / mic controls (video & quality page)
+│  │  ├─ LogView.vue              # event log
+│  │  ├─ StatusBar.vue            # status bar (service state / audience count / version)
+│  │  ├─ AboutView.vue            # about page (version info + theme / language switch, via sidebar "About")
+│  │  ├─ DialogCard.vue           # unified dialog base component (inherited from the scaffold)
+│  │  └─ Icon.vue                 # inline SVG icon component
+│  ├─ lib/
+│  │  ├─ tauri.ts                 # invoke wrapper (api object: displays/server/share/chat/logs commands)
+│  │  ├─ i18n.ts / theme.ts / dialogDrag.ts / appInfo.ts / icons.ts
+│  ├─ stores/
+│  │  ├─ settings.ts              # persisted settings (port/quality/fps/audio/mic device & volume/auto-share)
+│  │  ├─ share.ts                 # runtime state: display list / thumbnails / service polling / logs
+│  │  ├─ chat.ts                  # shared chat state: messages / incremental fetch / send / overlay geometry (250×350)
+│  │  └─ ui.ts                    # transient UI state (current view / dialog flags)
+│  ├─ dev-mock.ts                 # injects a mock Tauri environment for ?tauri-mock=1 (browser-only debugging)
+│  ├─ theme/fluent.ts             # Naive UI light/dark GlobalThemeOverrides
+│  └─ styles/global.css           # Fluent design tokens (CSS variables) & base styles
+└─ src-tauri/
+   ├─ tauri.conf.json             # productName=HiScreen, devUrl :1530
+   ├─ capabilities/default.json   # Tauri 2 permission list (window size/position/always-on-top etc. for the overlay)
+   ├─ Cargo.toml                  # single source of truth for the version; lib name = HiScreen_lib
+   └─ src/
+      ├─ main.rs                  # HiScreen_lib::run()
+      ├─ lib.rs                   # Builder: MediaState ownership + command registration + mixer + service autostart
+      ├─ config.rs                # AppConfig: theme/language/port/quality/fps/audio/mic device & volume/auto-share
+      ├─ hub.rs                   # shared hub: broadcast channels / audience registry / chat log ring / log ring / share state / ABR level / password & IP bans
+      ├─ capture.rs               # display enumeration / capture thread / JPEG encoding / preview thumbnails
+      ├─ cursor.rs                # mouse-cursor GDI compositing (Windows, overlaid on streamed frames)
+      ├─ audio.rs                 # audio capture (WASAPI loopback / cpal) + resampling/slicing + system/mic mixing
+      ├─ mic.rs                   # microphone capture (cpal, all platforms): device enumeration / volume / level meter
+      ├─ commands/mod.rs          # all Tauri commands (displays/server/share/chat/notice/password/logs)
+      └─ server/
+         ├─ mod.rs                # axum HTTP + WebSocket server (viewer sessions / password auth / IP bans / heartbeat / kick / ABR ladder / chat room)
+         └─ viewer.html           # self-contained viewer page (video/audio/level bar/stats/chat/nickname/rotate/fullscreen/notices/disconnect & slow-net banners/keep-awake)
+```
+
+## 📖 Common development guides
+
+**Adding a language**: ① add a JSON under `public/locales/` (copy the structure from `zh-CN.json`) → ② append the locale to `LANGUAGE_PREFERENCES` in `src/lib/i18n.ts` → ③ append an option to `languageOptions` in `AboutView.vue`.
+
+**Adding a Tauri command (IPC)**: ① write `#[tauri::command]` in `src-tauri/src/commands/mod.rs` → ② register it in `lib.rs`'s `invoke_handler!` → ③ wrap it in the `api` object in `src/lib/tauri.ts` and call it from components.
+
+**Tuning stream parameters**: capture fps / JPEG quality take effect live via atomics on `Hub` (the `update_share_params` command); the ABR ladder lives in the `LADDER` constant in `server/mod.rs` (each step is an fps / JPEG quality / max-width triple; the `L0` resolution cap is `STREAM_MAX_WIDTH`); the viewer-page protocol is documented in the header comment of `server/viewer.html` and `handle_control` in `server/mod.rs`.
+
+**macOS microphone permission**: mic capture is gated by macOS TCC; `NSMicrophoneUsageDescription` must exist in `src-tauri/Info.plist` (Tauri merges it automatically at package time). When permission is denied, CoreAudio does not error — it just delivers all-zero samples (the level bar stays at -90 dB); `src/mic_perm.rs` detects this and resumes capture automatically once authorized. Test with the packaged .app (the bare binary run by `tauri dev` belongs to the terminal app for permission purposes); after changing authorization state, reset with `tccutil reset Microphone com.hicode.hiscreen` to trigger the prompt again.
+
+**Note**: `server/viewer.html` is embedded into the binary at compile time via `include_str!`, so changes require a rebuild (restart `npm run tauri:dev`) to take effect; the viewer-page route already sends a `no-store` cache header so browsers never serve a stale page.
+
+## 📄 Related docs
+
+- [README.md](README.md) — 简体中文文档
+- [build.bat](build.bat) — Windows local build script usage

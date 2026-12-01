@@ -4,7 +4,9 @@
 
 **Rust + Tauri 2 + Vue 3 打造的局域网屏幕分享工具**
 
-主机选择任意屏幕开始分享 · 观众用浏览器扫码即看 · 系统声音 / 麦克风同步 · 观众管理 · 连接密码保护 · 跨平台（Windows / macOS / Linux）
+[简体中文](README.md) | [English](README_EN.md)
+
+主机选择任意屏幕开始分享 · 观众用浏览器扫码即看 · 系统声音 / 麦克风同步 · 在线文字群聊 · 自适应画质 · 观众管理 · 连接密码保护 · 跨平台（Windows / macOS / Linux）
 
 ![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/2.x-24C8D8?logo=tauri&logoColor=white)
@@ -41,6 +43,7 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 
 - 🖥️ **多显示器选择**：枚举所有物理显示器（分辨率 / 主显示器标记），选择任意一块开始分享，分享中可实时切换
 - 🌐 **浏览器观看**：观众页零依赖（HTTP + WebSocket 自包含页面），视频 JPEG 帧流 + 音频 PCM 流，自动重连
+- 🎚️ **自适应画质（ABR）**：服务端内置 5 档画质阶梯（帧率 / JPEG 质量 / 分辨率上限），根据观众实际到达率与绘制情况自动升降档（带迟滞防抖动）；换档实时生效并广播到观众页，无需重启分享
 - 🔊 **系统声音分享**：Windows 通过 WASAPI loopback 采集系统声音；macOS / Linux 优先取 PulseAudio/PipeWire monitor 源（否则麦克风）
 - 🎙️ **麦克风语音分享**：「视频与质量」页开启麦克风（默认关闭、会话级开关，每次启动都不开启），可选设备（下拉 + 刷新按钮）、调节音量（0–200%），绿→黄→红渐变实时电平条试音；开启后与系统声音自动混音推流
 - 🎛️ **画质可调**：视频质量（JPEG 质量 10–100%）与目标帧率（10–60 FPS）实时生效，无需重启分享
@@ -48,9 +51,25 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 - 🖼️ **主机预览**：每 2 秒同步一次，仅在窗口处于前台时更新（最小化 / 切到其它窗口自动暂停，切回自动恢复）；分享中预览同样实时刷新（缩略图由推流会话直接产出，不与采集冲突）
 - 📱 **扫码即看**：主机 UI 内嵌二维码，手机扫码直达观众页
 
+**在线文字群聊**
+
+- 💬 **双向群聊**：主机端聊天面板与观众网页端聊天框共用同一条消息流，消息格式「xxx 说：msg」；观众连接成功自动广播「欢迎 xxx 进入当前会议！」
+- 📌 **悬浮聊天窗**：主机一键把应用窗口缩为 250×350 半透明置顶聊天小窗（屏幕右上角、标题栏可拖拽移动），取消悬浮自动恢复原窗口大小与位置；聊天照常收发，两处界面共用实时列表
+- 😊 **表情输入**：主机端与观众端消息框前均有表情按钮，点击弹出表情列表，选一个表情插入输入框后弹窗自动收起
+- 🎨 **身份配色**：主机发言者显示为「主讲人」并以琥珀色高亮，观众保持主题蓝色，一眼区分身份；系统消息居中灰字
+- 🏷️ **观众昵称**：观众可在网页端设置昵称（回车或失焦才正式生效，输入过程中不生效），观众列表新增昵称列；首次设置广播「IP 用户设置昵称为 xxx」，修改昵称广播「xxx (IP) 用户昵称改为 xxx」
+
+**观众端体验**
+
+- 📐 **显示区恒定**：观众页显示区永远按主机显示器分辨率锁定布局，网速差时降低分辨率等比放大，只降清晰度、不跳动大小
+- 🐢 **慢网提示**：由服务端 ABR 档位直接驱动，网速差时观众页顶部弹出蓝色横幅「当前网速较差，已自动降低画质」，让用户及时了解画质下降原因
+- ⛔ **断连提示**：服务端突然断开时，已连接的观众页顶部显示红色横幅（图标 + 文字），实时显示区同步变灰变暗；重连成功自动恢复
+- 🔆 **保持唤醒**：观众页处于前台时保持设备唤醒（Wake Lock API，纯 HTTP 环境自动退化为静默视频兜底，失败自动重试）；切到其它标签页取消保持，切回自动恢复，避免观看中途设备息屏
+- 🔄 **画面旋转**：观众可 90° 步进旋转画面（旋转后自适应缩放铺满），方便竖屏场景观看
+
 **观众管理**
 
-- 👥 **实时观众列表**：设备系统 / 浏览器 / 延迟（RTT）/ 已连接时长 / 音频开关状态；点击「IP 地址」列头可按 IP 升序 / 降序排序（按数值比较，再点一次恢复加入顺序）
+- 👥 **实时观众列表**：昵称 / 设备系统 / 浏览器 / 延迟（RTT）/ 已连接时长 / 音频开关状态；点击「IP 地址」列头可按 IP 升序 / 降序排序（按数值比较，再点一次恢复加入顺序）
 - 📢 **广播通知**：主机发送文字通知，所有观众页弹横幅提示，可指定停留时长（5 秒 ~ 60 分钟）
 - 📊 **声音电平条**：观众页收到声音时显示绿→黄→红渐变 dB 电平条（数值同步显示），可一键开关显示
 - ⛔ **断开观众**：单独踢除任意观众连接，该 IP 10 分钟内无法重连（观众页显示剩余等待时间，到期自动恢复）
@@ -78,7 +97,7 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 | 音频采集 | Windows WASAPI loopback（windows crate 直调）；麦克风 cpal（全平台），开启后与系统声音 20ms 混音推流 |
 | 分发服务 | tokio + axum（HTTP 静态页 + WebSocket 双向流） |
 
-推流协议：WebSocket 二进制帧，首字节为类型（`1`=JPEG 视频，`2`=i16 48kHz 单声道 PCM 音频，20ms 分片）；控制面为 JSON 文本帧（meta / notice / ping-pong / stats），并含认证握手（need_auth / auth / auth_ok / auth_fail / auth_banned，`auth_banned` 同时承载密码错误锁定与断开观众的 IP 封禁提示，附带剩余秒数）。
+推流协议：WebSocket 二进制帧，首字节为类型（`1`=JPEG 视频，`2`=i16 48kHz 单声道 PCM 音频，20ms 分片）；控制面为 JSON 文本帧（meta / quality / notice / ping-pong / stats / chat），并含认证握手（need_auth / auth / auth_ok / auth_fail / auth_banned，`auth_banned` 同时承载密码错误锁定与断开观众的 IP 封禁提示，附带剩余秒数）。`meta` 携带显示器信息、音频开关与当前 ABR 档位（`abr`），换档时广播 `{"type":"quality","level":n}`；聊天面为增量拉取（`chat_since` 轮询 + 服务器主动推送 `chat` / `chat_history` / `chat_err`），系统消息为结构化 `{role:"system", kind, from, ip, text}`，由客户端本地化渲染。
 
 ## 📦 环境要求
 
@@ -102,13 +121,15 @@ npm run tauri:dev
 npm run tauri:build
 ```
 
-**使用流程**：启动 HiScreen → 服务自动监听 `:7870`（可在「网络设置」改端口）→「开始分享」选择显示器并点击开始（默认不自动分享；如需启动即分享，可手动编辑 `config.json` 的 `autoStart`）→ 观众浏览器打开界面上的地址或扫码即可观看（如开启了连接密码，观众需先输入正确密码）。
+**使用流程**：启动 HiScreen → 服务自动监听 `:7870`（可在「网络设置」改端口）→「开始分享」选择显示器并点击开始（默认不自动分享；如需启动即分享，可手动编辑 `config.json` 的 `autoStart`）→ 观众浏览器打开界面上的地址或扫码即可观看（如开启了连接密码，观众需先输入正确密码）→ 需要互动时在聊天面板（或悬浮聊天窗）与观众文字群聊。
 
 **纯浏览器调试**（不带 Tauri 窗口，后端功能自动降级）：
 
 ```bash
 npm run dev        # 浏览器打开 http://localhost:1530
 ```
+
+开发模式下访问 `http://localhost:1530/?tauri-mock=1` 可注入模拟 Tauri 环境（`src/dev-mock.ts`），便于在纯浏览器中调试聊天 / 状态等界面逻辑。
 
 ### Windows 本地构建脚本
 
@@ -128,7 +149,7 @@ npm run dev        # 浏览器打开 http://localhost:1530
 
 ```bash
 # 方式一：推送 v* 标签，自动构建四平台并发布 Release
-git tag v0.2.0 && git push origin v0.2.0
+git tag v1.0.0 && git push origin v1.0.0
 
 # 方式二：Actions 页面手动触发（workflow_dispatch），填入版本号
 ```
@@ -158,9 +179,10 @@ HiScreen/
 │  ├─ components/
 │  │  ├─ TitleBar.vue             # 自绘标题栏
 │  │  ├─ Sidebar.vue              # 左侧导航（开始分享/观众管理/网络设置/视频与质量/日志/关于）
-│  │  ├─ ShareView.vue            # 开始分享主视图（预览/来源/地址/二维码/事件流）
+│  │  ├─ ShareView.vue            # 开始分享主视图（预览/来源/地址/二维码/聊天面板/事件流）
+│  │  ├─ ChatPanel.vue            # 聊天面板（悬浮模式/表情选择/观众数徽章/系统消息渲染）
 │  │  ├─ AudienceView.vue         # 观众管理全页（含踢除）
-│  │  ├─ AudiencePanel.vue        # 观众表格 + 广播通知（share 页与观众页共用）
+│  │  ├─ AudiencePanel.vue        # 观众表格（昵称列）+ 广播通知（share 页与观众页共用）
 │  │  ├─ NetworkView.vue          # 网络设置（端口/地址列表/连接密码/防火墙手工放行指引）
 │  │  ├─ QualityView.vue          # 视频与质量全页
 │  │  ├─ QualityControls.vue      # 质量/帧率/音频/光标/麦克风控件（视频与质量页）
@@ -170,30 +192,33 @@ HiScreen/
 │  │  ├─ DialogCard.vue           # 弹窗统一基础组件（继承脚手架）
 │  │  └─ Icon.vue                 # 行内 SVG 图标组件
 │  ├─ lib/
-│  │  ├─ tauri.ts                 # invoke 封装（api 对象：displays/server/share/logs 等命令）
+│  │  ├─ tauri.ts                 # invoke 封装（api 对象：displays/server/share/chat/logs 等命令）
 │  │  ├─ i18n.ts / theme.ts / dialogDrag.ts / appInfo.ts / icons.ts
 │  ├─ stores/
 │  │  ├─ settings.ts              # 持久化设置（端口/画质/帧率/音频/麦克风设备与音量/自动分享）
 │  │  ├─ share.ts                 # 运行时状态：显示器列表/缩略图/服务状态轮询/日志
+│  │  ├─ chat.ts                  # 聊天共享状态：消息列表/增量拉取/发送/悬浮窗几何（250×350）
 │  │  └─ ui.ts                    # 瞬时 UI 状态（当前视图/弹窗开关）
+│  ├─ dev-mock.ts                 # ?tauri-mock=1 时注入模拟 Tauri 环境（纯浏览器调试）
 │  ├─ theme/fluent.ts             # Naive UI 浅色/深色 GlobalThemeOverrides
 │  └─ styles/global.css           # Fluent 设计令牌（CSS 变量）与基础样式
 └─ src-tauri/
    ├─ tauri.conf.json             # productName=HiScreen、devUrl :1530
+   ├─ capabilities/default.json   # Tauri 2 权限清单（窗口尺寸/位置/置顶等悬浮窗所需权限）
    ├─ Cargo.toml                  # 版本号唯一来源；lib 名 = HiScreen_lib
    └─ src/
       ├─ main.rs                  # HiScreen_lib::run()
       ├─ lib.rs                   # Builder：MediaState 托管 + 命令注册 + 混音器 + 服务自启动
       ├─ config.rs                # AppConfig：主题/语言/端口/画质/帧率/音频/麦克风设备与音量/自动分享
-      ├─ hub.rs                   # 共享中枢：广播通道/观众注册表/日志环/分享状态/连接密码与 IP 封禁
+      ├─ hub.rs                   # 共享中枢：广播通道/观众注册表/聊天记录环/日志环/分享状态/ABR 档位/连接密码与 IP 封禁
       ├─ capture.rs               # 屏幕枚举/采集线程/JPEG 编码/预览缩略图
       ├─ cursor.rs                # 鼠标光标 GDI 合成（Windows，推流帧叠加）
       ├─ audio.rs                 # 音频采集（WASAPI loopback / cpal）+ 重采样分片 + 系统声/麦克风混音
       ├─ mic.rs                   # 麦克风采集（cpal 全平台）：设备枚举/音量/电平表
-      ├─ commands/mod.rs          # 全部 Tauri 命令（displays/server/share/notice/password/logs）
+      ├─ commands/mod.rs          # 全部 Tauri 命令（displays/server/share/chat/notice/password/logs）
       └─ server/
-         ├─ mod.rs                # axum HTTP + WebSocket 服务（观众会话/密码认证/IP 封禁/心跳/踢除）
-         └─ viewer.html           # 自包含观众页（视频/音频/电平条/统计/截图/全屏/通知）
+         ├─ mod.rs                # axum HTTP + WebSocket 服务（观众会话/密码认证/IP 封禁/心跳/踢除/ABR 阶梯/聊天室）
+         └─ viewer.html           # 自包含观众页（视频/音频/电平条/统计/群聊/昵称/旋转/全屏/通知/断连与慢网横幅/保持唤醒）
 ```
 
 ## 📖 常见开发指南
@@ -202,10 +227,13 @@ HiScreen/
 
 **新增 Tauri 命令（IPC）**：① `src-tauri/src/commands/mod.rs` 写 `#[tauri::command]` → ② `lib.rs` 的 `invoke_handler!` 注册 → ③ `src/lib/tauri.ts` 的 `api` 对象封装，组件内调用。
 
-**调整推流参数**：采集 fps / JPEG 质量经 `Hub` 的原子量实时生效（`update_share_params` 命令）；观众页协议见 `server/viewer.html` 头部注释与 `server/mod.rs` 的 `handle_control`。
+**调整推流参数**：采集 fps / JPEG 质量经 `Hub` 的原子量实时生效（`update_share_params` 命令）；ABR 阶梯见 `server/mod.rs` 的 `LADDER` 常量（每档为 fps / JPEG 质量 / 最大宽度三元组，`L0` 档分辨率上限 `STREAM_MAX_WIDTH`）；观众页协议见 `server/viewer.html` 头部注释与 `server/mod.rs` 的 `handle_control`。
 
 **macOS 麦克风权限**：麦克风采集受 macOS TCC 权限管控，`src-tauri/Info.plist` 的 `NSMicrophoneUsageDescription` 必须存在（打包时 Tauri 会自动合并）。权限被拒时 CoreAudio 不报错、只送全零采样（表现为电平恒为 -90 dB），`src/mic_perm.rs` 负责检测并在授权后自动恢复采集。测试请用打包后的 .app（`tauri dev` 运行的裸二进制权限归属终端应用）；改过授权状态可用 `tccutil reset Microphone com.hicode.hiscreen` 重置后再弹窗。
 
+**注意事项**：`server/viewer.html` 通过 `include_str!` 编译期嵌入二进制，改动后需重新编译（`npm run tauri:dev` 重启）才会生效，观众页路由已带 `no-store` 缓存头避免浏览器使用旧缓存。
+
 ## 📄 相关文档
 
+- [README_EN.md](README_EN.md) — English documentation
 - [build.bat](build.bat) — Windows 本地构建脚本用法
