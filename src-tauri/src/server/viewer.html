@@ -118,6 +118,25 @@
     0%, 100% { opacity: 1; }
     50% { opacity: 0.3; }
   }
+  /* Slow-network hint: the stream resolution was auto-lowered. Blue reads
+     as an informational state, unlike the red disconnect banner. */
+  #speed-banner {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    z-index: 44;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    padding: 10px 16px;
+    background: rgba(28, 110, 220, 0.94);
+    color: #fff;
+    font-size: 13.5px;
+    font-weight: 600;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
+    user-select: none;
+  }
+  #speed-banner[hidden] { display: none; }
   #waiting {
     position: absolute;
     inset: 0;
@@ -495,6 +514,10 @@
       <svg class="blink" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.5 19.5h19z"/><path d="M12 10v4.5"/><path d="M12 17.2h.01"/></svg>
       <span id="conn-banner-text"></span>
     </div>
+    <div id="speed-banner" hidden>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4.5 11.8a10.6 10.6 0 0 1 15 0"/><path d="M7.7 15a6.3 6.3 0 0 1 8.6 0"/><path d="M12 18.3h.01"/></svg>
+      <span id="speed-banner-text"></span>
+    </div>
     <div id="waiting">
       <div class="spinner"></div>
       <div id="waiting-text">等待主机开始分享…</div>
@@ -581,6 +604,7 @@
       chatClose: "关闭",
       chatEmoji: "插入表情",
       chatRate: "发送太频繁，请稍后再试",
+      slowNet: "当前网速较差，已自动降低画质",
       rotate: "旋转画面",
       display: "显示器",
       levelShow: "显示声音电平",
@@ -616,6 +640,7 @@
       chatClose: "Close",
       chatEmoji: "Insert emoji",
       chatRate: "Sending too fast — slow down",
+      slowNet: "Network is slow — video quality lowered automatically",
       rotate: "Rotate view",
       display: "Display",
       levelShow: "Show audio level",
@@ -728,10 +753,17 @@
   // desaturated live area — until the automatic reconnect succeeds.
   var connBanner = $("conn-banner"), connBannerText = $("conn-banner-text"), stageEl = $("stage");
   connBannerText.textContent = I18N[LANG].reconnecting;
+  var speedBanner = $("speed-banner"), speedBannerText = $("speed-banner-text");
+  speedBannerText.textContent = I18N[LANG].slowNet;
+  function setSpeedHint(low) {
+    speedBanner.hidden = !low;
+  }
   var everConnected = false;
   function setLinkDown(down) {
     connBanner.hidden = !down;
     stageEl.classList.toggle("down", down);
+    // While the socket is down the red banner tells the whole story.
+    if (down) speedBanner.hidden = true;
   }
   function connect() {
     var proto = location.protocol === "https:" ? "wss://" : "ws://";
@@ -846,9 +878,17 @@
           metaFps = msg.fps || 0;
           metaAudio = !!msg.audio;
           updatePill(msg.display);
+          // The ABR level rides the meta (late joiners included): only a
+          // real downgrade shows the slow-network hint — the stream being
+          // capped below the display resolution also happens by design.
+          setSpeedHint(sharing && (msg.abr || 0) > 0);
           renderLevelBtnAvail(); // level toggle rides sharing + sound-on
           waiting.classList.toggle("hidden", sharing);
           if (sharing && LANG === "zh") waitingText.textContent = I18N.zh.waiting;
+          break;
+        case "quality":
+          // The ABR controller stepped the quality ladder on the host.
+          setSpeedHint(sharing && msg.level > 0);
           break;
         case "notice":
           showToast(msg.text, msg.duration);
@@ -1192,16 +1232,29 @@
   // fit. 90°/270° also rescale so the rotated picture still fills the
   // stage — a landscape share stays watchable on a portrait phone.
   var rotDeg = 0;
+  // Shared display's real resolution (the "max"), from the meta message.
+  // The canvas box locks to it: when the ABR ladder lowers the stream
+  // resolution the buffer shrinks, but the on-screen area stays put and
+  // the browser upscales the picture (same aspect) — a network wobble
+  // costs sharpness only, never size.
+  var dispW = 0, dispH = 0;
   function applyRotation() {
+    var sw = stage.clientWidth, sh = stage.clientHeight;
+    if (!sw || !sh) return;
+    var w = dispW || canvas.width, h = dispH || canvas.height;
+    if (!w || !h) return;
+    // Fit the display resolution into the stage; never above 1:1.
+    var fit = Math.min(sw / w, sh / h, 1);
+    canvas.style.width = Math.round(w * fit) + "px";
+    canvas.style.height = Math.round(h * fit) + "px";
     if (!rotDeg) {
       canvas.style.transform = "";
       return;
     }
-    var sw = stage.clientWidth, sh = stage.clientHeight;
-    var w = canvas.clientWidth, h = canvas.clientHeight;
-    if (!sw || !sh || !w || !h) return;
+    var cw = canvas.clientWidth, ch = canvas.clientHeight;
+    if (!cw || !ch) return;
     var s = 1;
-    if (rotDeg % 180) s = Math.min(sw / h, sh / w); // rotated bbox is h×w
+    if (rotDeg % 180) s = Math.min(sw / ch, sh / cw); // rotated bbox is h×w
     canvas.style.transform = "rotate(" + rotDeg + "deg) scale(" + s + ")";
   }
   $("btn-rot").addEventListener("click", function () {
@@ -1388,12 +1441,25 @@
     pillText.textContent = I18N[LANG].idle;
   }
   function updatePill(display) {
-    if (!sharing || !display) { setPillIdle(); return; }
+    if (!sharing || !display) {
+      setPillIdle();
+      dispW = 0;
+      dispH = 0;
+      setSpeedHint(false);
+      return;
+    }
     pill.classList.add("live");
     var name = display.name || (I18N[LANG].display + " " + (display.id + 1));
     var text = name + " · " + display.width + "×" + display.height;
     if (display.primary) text += " (" + I18N[LANG].primary + ")";
     pillText.textContent = text;
+    // New max resolution: relock the canvas box to it. The slow-network
+    // hint is driven by the server's ABR level (meta / quality messages),
+    // not by comparing resolutions — the cap below the display resolution
+    // is by design and happens on a healthy link too.
+    dispW = display.width || 0;
+    dispH = display.height || 0;
+    applyRotation();
   }
   setPillIdle();
   waitingText.textContent = I18N[LANG].waiting;

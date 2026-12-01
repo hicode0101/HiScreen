@@ -506,6 +506,12 @@ function toggleOverlay(): void {
   color: #4cc2ff;
 }
 
+/* The generic floating override above would flatten the host name to
+   blue as well — keep the amber distinction in the overlay. */
+.chat-panel.floating .chat-msg.host .c-name {
+  color: var(--warning);
+}
+
 .chat-panel.floating .chat-empty {
   color: rgba(255, 255, 255, 0.5);
 }

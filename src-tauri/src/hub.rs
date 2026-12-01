@@ -311,6 +311,10 @@ pub struct Hub {
     pub ladder_fps: AtomicU32,
     pub ladder_quality: AtomicU32,
     pub ladder_max_width: AtomicU32,
+    /// Current ABR level (0 = unconstrained). Broadcast to viewers so their
+    /// "slow network" hint reflects an actual downgrade, never the static
+    /// resolution cap that also applies on a healthy link.
+    pub ladder_level: AtomicU32,
     /// Cumulative count of encoded video messages (keyframes + tile batches).
     pub frames_sent: AtomicU32,
 }
@@ -355,6 +359,7 @@ impl Hub {
             ladder_fps: AtomicU32::new(60), // unconstrained until ABR lowers it
             ladder_quality: AtomicU32::new(100),
             ladder_max_width: AtomicU32::new(STREAM_MAX_WIDTH),
+            ladder_level: AtomicU32::new(0),
             frames_sent: AtomicU32::new(0),
         }
     }
@@ -479,6 +484,7 @@ impl Hub {
             "display": share.display,
             "fps": self.fps.load(Ordering::Relaxed),
             "audio": self.audio_on.load(Ordering::Relaxed),
+            "abr": self.ladder_level.load(Ordering::Relaxed),
         });
         json.to_string()
     }

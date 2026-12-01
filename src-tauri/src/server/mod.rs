@@ -232,6 +232,13 @@ fn apply_ladder(hub: &Hub, level: usize, win_bytes: u64) {
     hub.ladder_fps.store(fps, Ordering::Relaxed);
     hub.ladder_quality.store(quality, Ordering::Relaxed);
     hub.ladder_max_width.store(max_width, Ordering::Relaxed);
+    hub.ladder_level.store(level as u32, Ordering::Relaxed);
+    // Tell every viewer about the actual downgrade: their "slow network"
+    // hint must react to the ABR leaving level 0, never to the resolution
+    // being capped (that also happens by design on a healthy link).
+    hub.push_control(
+        serde_json::json!({ "type": "quality", "level": level }).to_string(),
+    );
     let mbps = (win_bytes as f64 / ABR_TICK as f64) * 8.0 / 1e6;
     hub.log(
         LogLevel::Info,
