@@ -596,23 +596,56 @@
   }
 
   // ---------- video ----------
+  // Newest-frame-wins decoding: an arriving frame replaces any still-pending
+  // one and only the latest is decoded. A slow link or slow machine drops
+  // stale frames instead of stacking a growing backlog, so the picture stays
+  // as fresh as the connection allows and latency never accumulates.
+  // createImageBitmap keeps the JPEG decode off the main thread (with an
+  // Image fallback for older engines).
+  var pendingFrame = null, decoding = false;
   function drawFrame(bytes) {
+    pendingFrame = bytes;
+    pumpFrame();
+  }
+  function pumpFrame() {
+    if (decoding || !pendingFrame) return;
+    var bytes = pendingFrame;
+    pendingFrame = null;
     var blob = new Blob([bytes], { type: "image/jpeg" });
-    var url = URL.createObjectURL(blob);
-    var img = new Image();
-    img.onload = function () {
-      if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
-        canvas.width = img.naturalWidth;
-        canvas.height = img.naturalHeight;
-        statRes.textContent = img.naturalWidth + "×" + img.naturalHeight;
-        applyRotation(); // the fit-scale depends on the intrinsic size
-      }
-      ctx.drawImage(img, 0, 0);
-      frameCount++;
-      URL.revokeObjectURL(url);
-    };
-    img.onerror = function () { URL.revokeObjectURL(url); };
-    img.src = url;
+    if (typeof createImageBitmap === "function") {
+      decoding = true;
+      createImageBitmap(blob).then(function (bmp) {
+        paint(bmp.width, bmp.height, function () { ctx.drawImage(bmp, 0, 0); });
+        bmp.close();
+        decoding = false;
+        pumpFrame();
+      }, function () {
+        decoding = false;
+        pumpFrame();
+      });
+    } else {
+      var url = URL.createObjectURL(blob);
+      var img = new Image();
+      decoding = true;
+      img.onload = function () {
+        paint(img.naturalWidth, img.naturalHeight, function () { ctx.drawImage(img, 0, 0); });
+        URL.revokeObjectURL(url);
+        decoding = false;
+        pumpFrame();
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); decoding = false; pumpFrame(); };
+      img.src = url;
+    }
+  }
+  function paint(w, h, draw) {
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      statRes.textContent = w + "×" + h;
+      applyRotation(); // the fit-scale depends on the intrinsic size
+    }
+    draw();
+    frameCount++;
   }
 
   // ---------- audio ----------

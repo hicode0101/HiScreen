@@ -16,6 +16,12 @@ use crate::hub::{DisplayMeta, Hub, LogLevel, FRAME_VIDEO};
 /// Width cap for the host-side preview thumbnails; the persistent grabber
 /// and the session preview publisher must agree.
 pub const PREVIEW_MAX_WIDTH: u32 = 480;
+/// Width cap for the streamed video itself. 30 full-resolution JPEGs/s
+/// (quality 80: ~0.5–1 MB per 1080p frame, several MB at 4K) exceeds what
+/// typical LAN/Wi-Fi links can carry, so oversized displays are downscaled
+/// before encoding — viewers otherwise starve down to 1–2 fps. Screens at
+/// or below the cap are encoded untouched.
+const STREAM_MAX_WIDTH: u32 = 1920;
 /// The session publishes preview thumbnails at this cadence; mirrors the
 /// frontend preview loop (share.ts PREVIEW_INTERVAL_MS).
 const PREVIEW_PUBLISH_INTERVAL: Duration = Duration::from_secs(2);
@@ -185,10 +191,21 @@ fn capture_session(
 }
 
 fn encode_and_broadcast(hub: &Hub, frame: &[u8], w: usize, h: usize) {
+    // Downscale oversized captures first; the cursor was already composited
+    // at full res, so it just scales down with the picture.
+    let scale = ((w as f32 / STREAM_MAX_WIDTH as f32).ceil() as usize).max(1);
+    let owned;
+    let (fw, fh, data): (usize, usize, &[u8]) = if scale > 1 {
+        let (dw, dh) = ((w / scale).max(1), (h / scale).max(1));
+        owned = downscale_bgra(frame, w, h, dw, dh);
+        (dw, dh, &owned[..])
+    } else {
+        (w, h, frame)
+    };
     let quality = hub.quality.load(Ordering::Relaxed).clamp(1, 100) as u8;
     let mut jpeg = Vec::with_capacity(96 * 1024);
     let encoder = Encoder::new(&mut jpeg, quality);
-    if encoder.encode(frame, w as u16, h as u16, ColorType::Bgra).is_err() {
+    if encoder.encode(data, fw as u16, fh as u16, ColorType::Bgra).is_err() {
         return;
     }
     let mut msg = Vec::with_capacity(jpeg.len() + 1);
