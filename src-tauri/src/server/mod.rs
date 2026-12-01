@@ -78,7 +78,14 @@ pub fn start(hub: Arc<Hub>, port: u16) -> Result<ServerHandle, String> {
                 let addr = listener.local_addr().ok();
                 let _ = bound_tx.send(Ok(addr.expect("bound listener has an addr")));
                 let app = Router::new()
-                    .route("/", get(|| async { Html(VIEWER_HTML) }))
+                    .route(
+                        "/",
+                        // no-store: the page is tiny and is rebuilt into the
+                        // binary on every release — a cached stale viewer
+                        // page (missing newer features) is far worse than
+                        // re-fetching a few tens of KB.
+                        get(|| async { ([("cache-control", "no-store")], Html(VIEWER_HTML)) }),
+                    )
                     .route("/health", get(|| async { "ok" }))
                     .route("/ws", get(ws_route))
                     .with_state(hub2.clone());
@@ -129,7 +136,7 @@ const LADDER: [(u32, u32, u32); 5] = [
 /// Window (seconds) between ABR evaluations; a downgrade needs this many
 /// consecutive bad windows, an upgrade more (hysteresis against flapping).
 const ABR_TICK: u64 = 2;
-const ABR_DOWN_AFTER: u32 = 2;
+const ABR_DOWN_AFTER: u32 = 3;
 const ABR_UP_AFTER: u32 = 4;
 
 /// Adaptive bitrate controller: watches the viewers' reported counters
@@ -179,21 +186,29 @@ pub async fn abr_controller(hub: Arc<Hub>) {
             *last = s;
 
             // Health checks only matter while content is actually flowing
-            // (≥5 encoded video messages per second).
+            // (≥5 encoded video messages per second). The thresholds are
+            // deliberately loose: short bursts (viewer joins, dense tile
+            // batches, the viewer's intentional supersede-drops) must not
+            // read as congestion — only sustained starvation may step the
+            // ladder down, otherwise quality oscillates on any link.
             if d_frames >= ABR_TICK as u32 * 5 {
                 let sent_fps = d_frames / ABR_TICK as u32;
                 let arrived_fps = d_arrived / ABR_TICK as u32;
                 let painted_fps = d_painted / ABR_TICK as u32;
-                // Server skipped frames for this viewer (link saturated).
-                if d_lagged > 2 {
+                // Server skipped frames for this viewer (link saturated) —
+                // a couple of overflow skips is noise, sustained skipping
+                // is not.
+                if d_lagged > 8 {
                     unhealthy = true;
                 }
-                // The link cannot carry what we produce.
-                if arrived_fps * 10 < sent_fps * 7 {
+                // The link cannot carry what we produce (sustained).
+                if arrived_fps * 2 < sent_fps {
                     unhealthy = true;
                 }
-                // The viewer cannot decode what it receives (drops build).
-                if arrived_fps >= 5 && painted_fps * 10 < arrived_fps * 7 {
+                // The viewer cannot decode what it receives (sustained,
+                // meaningful volume — supersede-drops during bursts are by
+                // design and stay below this bar).
+                if arrived_fps >= 10 && painted_fps * 2 < arrived_fps {
                     unhealthy = true;
                 }
             }

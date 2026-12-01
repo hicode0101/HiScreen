@@ -328,7 +328,12 @@ pub fn now_ms() -> u64 {
 
 impl Hub {
     pub fn new(fps: u32, quality: u32, audio_on: bool, cursor_on: bool) -> Self {
-        let (video_tx, _) = broadcast::channel(4);
+        // Video cap 16: enough slack to absorb short bursts (viewer joins
+        // emit keyframes, busy scenes emit dense tile batches) without
+        // overflowing the moment a subscriber's TCP write stalls. Overflow
+        // skips still bound latency, but the ABR must not read every such
+        // skip as congestion — see the loosened health thresholds there.
+        let (video_tx, _) = broadcast::channel(16);
         let (audio_tx, _) = broadcast::channel(64);
         let (control_tx, _) = broadcast::channel(32);
         Self {
@@ -388,16 +393,9 @@ impl Hub {
 
     /// Rebuild and broadcast the current meta object (share state + params).
     pub fn broadcast_meta(&self) {
-        let share = self.share.lock().unwrap();
-        let json = serde_json::json!({
-            "type": "meta",
-            "sharing": share.sharing,
-            "display": share.display,
-            "fps": self.fps.load(Ordering::Relaxed),
-            "audio": self.audio_on.load(Ordering::Relaxed),
-        });
-        drop(share);
-        self.push_control(json.to_string());
+        // Delegate to meta_json so both paths always carry the same fields
+        // (this one previously drifted and dropped the ABR level).
+        self.push_control(self.meta_json());
     }
 
     /// Send a text notice to every viewer (and log it locally).

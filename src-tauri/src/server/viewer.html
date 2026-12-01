@@ -802,6 +802,115 @@
     }
   }
 
+  // ---------- keep awake ----------
+  // While this page is the one being looked at, keep the device awake so a
+  // share is not interrupted by the screen dozing off; switching away
+  // releases the wake lock (the browser force-releases on hide anyway) and
+  // coming back re-acquires. Best-effort, two paths:
+  // 1. Screen Wake Lock API — needs a secure context (localhost/HTTPS).
+  // 2. Plain-HTTP LAN access has no such API, so a silent 1-px looping
+  //    video stands in: playing video also keeps mobile screens awake, and
+  //    the browser pauses it while the page is hidden — same lifecycle.
+  // Neither available: the page behaves exactly as before.
+  var wakeLock = null;
+  var noSleepVideo = null;
+  var wakeError = "";
+
+  function makeNoSleepSrc(cb) {
+    // Record ~0.3 s of a 2×2 canvas so no media asset needs shipping.
+    try {
+      var c = document.createElement("canvas");
+      c.width = 2;
+      c.height = 2;
+      c.getContext("2d").fillRect(0, 0, 2, 2);
+      var mime = ["video/webm;codecs=vp8", "video/webm", "video/mp4"].filter(
+        function (m) { return MediaRecorder.isTypeSupported(m); },
+      )[0];
+      if (!mime) return;
+      var rec = new MediaRecorder(c.captureStream(), { mimeType: mime });
+      var parts = [];
+      rec.ondataavailable = function (e) {
+        if (e.data && e.data.size) parts.push(e.data);
+      };
+      rec.onstop = function () { cb(new Blob(parts, { type: mime })); };
+      rec.start();
+      setTimeout(function () { rec.stop(); }, 300);
+    } catch (e) {}
+  }
+
+  function setNoSleepVideo(play) {
+    if (!noSleepVideo) {
+      if (
+        typeof MediaRecorder === "undefined" ||
+        !HTMLCanvasElement.prototype.captureStream
+      ) {
+        return;
+      }
+      var v = document.createElement("video");
+      v.muted = true;
+      v.loop = true;
+      v.playsInline = true;
+      v.setAttribute("playsinline", "");
+      // 1 px and nearly invisible, but rendered: display:none would let
+      // the browser suspend playback and defeat the wake effect.
+      v.style.cssText =
+        "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0.01;pointer-events:none;";
+      document.body.appendChild(v);
+      noSleepVideo = v;
+      makeNoSleepSrc(function (blob) {
+        if (!noSleepVideo) return;
+        noSleepVideo.src = URL.createObjectURL(blob);
+        if (play) noSleepVideo.play().catch(function () {});
+      });
+      return;
+    }
+    if (play) noSleepVideo.play().catch(function () {});
+    else noSleepVideo.pause();
+  }
+
+  async function updateWake() {
+    var want = document.visibilityState === "visible";
+    if (navigator.wakeLock && navigator.wakeLock.request) {
+      if (want) {
+        if (!wakeLock) {
+          try {
+            wakeLock = await navigator.wakeLock.request("screen");
+            wakeError = "";
+            wakeLock.addEventListener("release", function () {
+              wakeLock = null; // the browser may force-release on hide
+            });
+          } catch (e) {
+            wakeError = String(e && e.message || e);
+            setNoSleepVideo(true); // API refused — fall back to the video
+          }
+        }
+      } else {
+        if (wakeLock) {
+          try { await wakeLock.release(); } catch (err) {}
+          wakeLock = null;
+        }
+        setNoSleepVideo(false);
+      }
+    } else {
+      setNoSleepVideo(want);
+    }
+  }
+  document.addEventListener("visibilitychange", function () { updateWake(); });
+  updateWake();
+  // Keep retrying while visible: an initial refusal (or a lock the system
+  // dropped later) must not leave the machine without a wake lock — on a
+  // desktop the video fallback alone cannot stop display sleep.
+  setInterval(function () { updateWake(); }, 5000);
+  // Diagnostic accessor for tests / console debugging.
+  window.__hiscreenWake = function () {
+    return {
+      api: !!(navigator.wakeLock && navigator.wakeLock.request),
+      held: !!wakeLock,
+      wakeError: wakeError,
+      videoPlaying: !!(noSleepVideo && !noSleepVideo.paused && !noSleepVideo.ended),
+    };
+  };
+
   // ---------- connection password ----------
   // The host may require a password before the socket starts streaming.
   // While waiting, the server sends need_auth and accepts exactly one
