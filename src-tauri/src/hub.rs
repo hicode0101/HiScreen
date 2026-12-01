@@ -25,6 +25,33 @@ pub fn valid_nick(nick: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Chat length cap in Unicode chars (emoji count as one each); enforced
+/// after the sender's text has been trimmed and stripped of control chars.
+pub const MAX_CHAT_LEN: usize = 300;
+/// Viewer flood gate: at most this many messages per `CHAT_RATE_WINDOW`.
+pub const CHAT_RATE_MAX: usize = 5;
+/// Time window for the viewer chat flood gate.
+pub const CHAT_RATE_WINDOW: Duration = Duration::from_secs(5);
+/// Chat history ring-buffer size (served to late joiners and the host UI).
+pub const MAX_CHAT_LOG: usize = 100;
+
+/// One chat message. `role` is "host", "viewer" or "system"; viewer senders
+/// show their nickname, falling back to their IP while none is set. System
+/// events carry an optional `kind` (`nick_set` / `nick_change` announcements)
+/// that clients render as localized text; `ip` holds the actor's address
+/// when the wording needs it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatMsg {
+    pub ts: u64,
+    pub role: String,
+    pub from: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+}
+
 /// First byte of every binary WebSocket frame identifies the payload type.
 pub const FRAME_VIDEO: u8 = 1;
 pub const FRAME_AUDIO: u8 = 2;
@@ -179,6 +206,8 @@ pub struct ViewerEntry {
     pub addr: String,
     /// Viewer-chosen nickname (validated by `valid_nick`); empty = unset.
     pub nick: Mutex<String>,
+    /// Recent chat send times for the viewer flood gate (`allow_chat`).
+    pub chat_times: Mutex<VecDeque<Instant>>,
     pub audio_on: AtomicBool,
     pub latency_ms: AtomicU32,
     pub since_ms: u64,
@@ -202,6 +231,26 @@ impl ViewerEntry {
     pub fn nick_ref(&self) -> String {
         self.nick.lock().unwrap().clone()
     }
+
+    /// Flood gate for viewer chat: at most `CHAT_RATE_MAX` messages per
+    /// `CHAT_RATE_WINDOW`. Slides over recent send times; host messages
+    /// never pass through here.
+    pub fn allow_chat(&self) -> bool {
+        let mut times = self.chat_times.lock().unwrap();
+        let now = Instant::now();
+        while let Some(front) = times.front() {
+            if now.duration_since(*front) > CHAT_RATE_WINDOW {
+                times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if times.len() >= CHAT_RATE_MAX {
+            return false;
+        }
+        times.push_back(now);
+        true
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -220,6 +269,9 @@ pub struct Hub {
     pub viewers: Mutex<Vec<Arc<ViewerEntry>>>,
     pub next_viewer_id: AtomicUsize,
     pub logs: Mutex<VecDeque<LogEntry>>,
+    /// Recent chat messages (ring buffer) served to late joiners and polled
+    /// by the host UI; live messages ride the control broadcast.
+    pub chat_log: Mutex<VecDeque<ChatMsg>>,
     pub share: Mutex<ShareState>,
     /// Whether audio streaming is enabled (toggled live).
     pub audio_on: AtomicBool,
@@ -282,6 +334,7 @@ impl Hub {
             viewers: Mutex::new(Vec::new()),
             next_viewer_id: AtomicUsize::new(1),
             logs: Mutex::new(VecDeque::new()),
+            chat_log: Mutex::new(VecDeque::new()),
             share: Mutex::new(ShareState {
                 sharing: false,
                 display: None,
@@ -354,9 +407,72 @@ impl Hub {
         self.log(LogLevel::Info, format!("广播通知({duration_secs}s): {text}"));
     }
 
+    /// Append a chat message to the ring buffer and broadcast it to every
+    /// viewer on the control channel. Timestamps are strictly monotonic so
+    /// the host UI's `chat_since` polling can never skip or double-show one.
+    pub fn push_chat(&self, role: &str, from: String, text: String) -> ChatMsg {
+        self.push_chat_ex(role, from, text, None, None)
+    }
+
+    /// System event with a client-localized rendering `kind` (`nick_set` /
+    /// `nick_change`): `from` labels the actor, `ip` carries their address.
+    pub fn push_system(&self, kind: &str, from: String, ip: Option<String>, text: String) -> ChatMsg {
+        self.push_chat_ex("system", from, text, Some(kind.to_string()), ip)
+    }
+
+    fn push_chat_ex(
+        &self,
+        role: &str,
+        from: String,
+        text: String,
+        kind: Option<String>,
+        ip: Option<String>,
+    ) -> ChatMsg {
+        let mut log = self.chat_log.lock().unwrap();
+        let last_ts = log.back().map(|m| m.ts).unwrap_or(0);
+        let msg = ChatMsg {
+            ts: now_ms().max(last_ts.saturating_add(1)),
+            role: role.to_string(),
+            from,
+            text,
+            kind,
+            ip,
+        };
+        log.push_back(msg.clone());
+        while log.len() > MAX_CHAT_LOG {
+            log.pop_front();
+        }
+        drop(log);
+        let mut json = serde_json::json!({
+            "type": "chat",
+            "ts": msg.ts,
+            "role": msg.role,
+            "from": msg.from,
+            "text": msg.text,
+        });
+        if let Some(k) = &msg.kind {
+            json["kind"] = serde_json::json!(k);
+        }
+        if let Some(a) = &msg.ip {
+            json["ip"] = serde_json::json!(a);
+        }
+        self.push_control(json.to_string());
+        msg
+    }
+
+    /// Chat messages newer than `ts` (pass 0 for the whole ring buffer).
+    pub fn chat_since(&self, ts: u64) -> Vec<ChatMsg> {
+        self.chat_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.ts > ts)
+            .cloned()
+            .collect()
+    }
+
     /// Serialize the current meta object (used as the first WS message).
-    pub fn meta_json(&self) -> String {
-        let share = self.share.lock().unwrap();
+    pub fn meta_json(&self) -> String {        let share = self.share.lock().unwrap();
         let json = serde_json::json!({
             "type": "meta",
             "sharing": share.sharing,
@@ -486,5 +602,93 @@ mod kick_ban_tests {
         b.ban(a, KICK_BAN_DURATION);
         let secs = b.ban_left_secs(&a).expect("re-kick must refresh the ban");
         assert!((599..=600).contains(&secs));
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+
+    #[test]
+    fn chat_log_is_ring_buffered_with_monotonic_ts() {
+        let hub = Hub::new(30, 80, true, true);
+        for i in 0..MAX_CHAT_LOG + 20 {
+            hub.push_chat("viewer", format!("v{i}"), format!("m{i}"));
+        }
+        let log = hub.chat_log.lock().unwrap();
+        assert_eq!(log.len(), MAX_CHAT_LOG);
+        // Strictly increasing: the poller's ts>lastTs filter stays correct
+        // even when several messages land within the same millisecond.
+        let ts: Vec<u64> = log.iter().map(|m| m.ts).collect();
+        for w in ts.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        drop(log);
+        // Everything below the cap is dropped, so `since(0)` returns the cap.
+        assert_eq!(hub.chat_since(0).len(), MAX_CHAT_LOG);
+        let newest = hub.chat_log.lock().unwrap().back().unwrap().clone();
+        let tail = hub.chat_since(newest.ts);
+        assert!(tail.is_empty());
+        let prev = newest.ts - 1;
+        assert_eq!(hub.chat_since(prev).len(), 1);
+    }
+
+    #[test]
+    fn viewer_chat_flood_gate_slides() {
+        let entry = ViewerEntry {
+            id: 1,
+            os: Mutex::new(String::new()),
+            browser: Mutex::new(String::new()),
+            addr: "192.168.0.9".into(),
+            nick: Mutex::new(String::new()),
+            chat_times: Mutex::new(VecDeque::new()),
+            audio_on: AtomicBool::new(true),
+            latency_ms: AtomicU32::new(0),
+            since_ms: 0,
+            arrived_total: AtomicU32::new(0),
+            painted_total: AtomicU32::new(0),
+            dropped_total: AtomicU32::new(0),
+            bytes_total: AtomicU64::new(0),
+            lagged_total: AtomicU32::new(0),
+            kick: tokio::sync::mpsc::unbounded_channel().0,
+        };
+        for _ in 0..CHAT_RATE_MAX {
+            assert!(entry.allow_chat());
+        }
+        assert!(!entry.allow_chat()); // window full
+        // Backdating every send time past the window frees the gate again.
+        *entry.chat_times.lock().unwrap() = {
+            let mut old = VecDeque::new();
+            old.push_back(Instant::now() - CHAT_RATE_WINDOW - Duration::from_secs(1));
+            old
+        };
+        assert!(entry.allow_chat());
+    }
+
+    #[test]
+    fn system_nick_messages_carry_kind_and_ip() {
+        let hub = Hub::new(30, 80, true, true);
+        // First-time set: actor labeled by the IP, no separate ip field.
+        let m = hub.push_system("nick_set", "192.168.0.9".into(), None, "bob".into());
+        let j = serde_json::to_value(&m).unwrap();
+        assert_eq!(j["role"], "system");
+        assert_eq!(j["kind"], "nick_set");
+        assert_eq!(j["from"], "192.168.0.9");
+        assert_eq!(j["text"], "bob");
+        assert!(j.get("ip").is_none());
+        // Change: actor is the old nick, the address rides the ip field.
+        let m = hub.push_system(
+            "nick_change",
+            "bob".into(),
+            Some("192.168.0.9".into()),
+            "bobby".into(),
+        );
+        let j = serde_json::to_value(&m).unwrap();
+        assert_eq!(j["kind"], "nick_change");
+        assert_eq!(j["from"], "bob");
+        assert_eq!(j["ip"], "192.168.0.9");
+        assert_eq!(j["text"], "bobby");
+        // Both are visible through the incremental poll like any chat line.
+        assert_eq!(hub.chat_since(0).len(), 2);
     }
 }

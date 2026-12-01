@@ -24,8 +24,8 @@ use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::hub::{
-    now_ms, valid_nick, Hub, LogLevel, PwFail, ViewerEntry, PW_BAN_DURATION, PW_MAX_FAILS,
-    STREAM_MAX_WIDTH,
+    now_ms, valid_nick, Hub, LogLevel, PwFail, ViewerEntry, MAX_CHAT_LEN, PW_BAN_DURATION,
+    PW_MAX_FAILS, STREAM_MAX_WIDTH,
 };
 
 const VIEWER_HTML: &str = include_str!("viewer.html");
@@ -338,6 +338,7 @@ async fn viewer_socket(socket: WebSocket, hub: Arc<Hub>, ip: IpAddr) {
         browser: Mutex::new(String::new()),
         addr: ip.to_string(),
         nick: Mutex::new(String::new()),
+        chat_times: Mutex::new(std::collections::VecDeque::new()),
         audio_on: AtomicBool::new(true),
         latency_ms: AtomicU32::new(0),
         since_ms: now_ms(),
@@ -374,6 +375,16 @@ async fn viewer_socket(socket: WebSocket, hub: Arc<Hub>, ip: IpAddr) {
                 remove_viewer(&hub, &entry);
                 return;
             }
+        }
+    }
+    // Recent chat so a late joiner (or a reconnecting one) sees the
+    // conversation so far; the page replaces its local list with this.
+    let history = hub.chat_since(0);
+    if !history.is_empty() {
+        let msg = json!({ "type": "chat_history", "items": history }).to_string();
+        if sink.send(Message::text(msg)).await.is_err() {
+            remove_viewer(&hub, &entry);
+            return;
         }
     }
 
@@ -587,10 +598,67 @@ fn handle_control(
                 apply_nick(hub, entry, nick);
             }
             hub.log(LogLevel::Info, format!("观众识别: {os} · {browser} ({})", entry.addr));
+            // Connection established: announce the join to the whole chat
+            // room. The name follows the just-applied nickname, falling back
+            // to the IP; clients render the localized welcome line.
+            let who = {
+                let nick = entry.nick_ref();
+                if nick.is_empty() {
+                    entry.addr.clone()
+                } else {
+                    nick
+                }
+            };
+            hub.push_chat("system", who, String::new());
         }
         Some("nick") => {
             let nick = v.get("nick").and_then(|x| x.as_str()).unwrap_or("");
+            let old = entry.nick_ref().to_string();
             apply_nick(hub, entry, nick);
+            let new = entry.nick_ref();
+            if new == old || new.is_empty() {
+                // Unchanged (reconnect resend) or rejected — nothing to say.
+                return;
+            }
+            // Announce nickname activity to the chat room; clients render
+            // the localized line. First-time sets are labeled by the IP,
+            // changes carry the previous nick plus the address.
+            if old.is_empty() {
+                hub.push_system("nick_set", entry.addr.clone(), None, new.to_string());
+            } else {
+                hub.push_system(
+                    "nick_change",
+                    old,
+                    Some(entry.addr.clone()),
+                    new.to_string(),
+                );
+            }
+        }
+        Some("chat") => {
+            // Trim, strip control characters, cap the length; emoji are
+            // plain text and pass through untouched.
+            let raw = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            let text: String = raw.chars().filter(|c| !c.is_control()).collect();
+            let text = text.trim().to_string();
+            if text.is_empty() || text.chars().count() > MAX_CHAT_LEN {
+                return;
+            }
+            if !entry.allow_chat() {
+                let msg = json!({ "type": "chat_err", "reason": "rate" }).to_string();
+                let _ = reply_tx.send(Message::text(msg));
+                return;
+            }
+            // The sender's nickname labels the message; fall back to the IP
+            // while none is set.
+            let from = {
+                let nick = entry.nick_ref();
+                if nick.is_empty() {
+                    entry.addr.clone()
+                } else {
+                    nick
+                }
+            };
+            hub.push_chat("viewer", from, text);
         }
         Some("ping") => {
             // Client-initiated latency probe: echo the timestamp back.

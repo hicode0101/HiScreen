@@ -134,6 +134,8 @@ pub fn run() {
             commands::share_stop,
             commands::broadcast_notice,
             commands::kick_viewer,
+            commands::chat_send,
+            commands::chat_since,
             commands::get_logs,
             commands::clear_logs,
         ])

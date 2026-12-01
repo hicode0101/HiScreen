@@ -16,7 +16,7 @@ import {
 } from "@/stores/share";
 import { settings } from "@/stores/settings";
 import { isTauri, openExternal } from "@/lib/tauri";
-import AudiencePanel from "./AudiencePanel.vue";
+import ChatPanel from "./ChatPanel.vue";
 import Icon from "./Icon.vue";
 
 const { t } = useI18n();
@@ -170,8 +170,8 @@ async function refreshSources(): Promise<void> {
       </div>
 
       <aside class="right-col">
-        <section class="card audience-card">
-          <AudiencePanel compact />
+        <section class="card chat-card">
+          <ChatPanel />
         </section>
         <section class="card events-card">
           <h3 class="section-title">{{ t("share.events") }}</h3>
@@ -407,7 +407,7 @@ async function refreshSources(): Promise<void> {
   font-weight: 650;
 }
 
-.audience-card {
+.chat-card {
   height: 400px;
 }
 

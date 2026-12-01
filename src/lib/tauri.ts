@@ -52,6 +52,18 @@ export interface LogEntry {
   msg: string;
 }
 
+/** One chat message (host/viewer/system); `from` is a nickname or an IP. */
+export interface ChatMsg {
+  ts: number;
+  role: "host" | "viewer" | "system";
+  from: string;
+  text: string;
+  /** System events: how to render the line (welcome / nickname changes). */
+  kind?: "nick_set" | "nick_change";
+  /** Actor's IP for the nickname-change wording. */
+  ip?: string;
+}
+
 /** Session-only connection-password state (never stored in config.json). */
 export interface PasswordState {
   enabled: boolean;
@@ -98,6 +110,8 @@ export const api = {
   broadcastNotice: (text: string, durationSecs: number) =>
     invoke<void>("broadcast_notice", { text, durationSecs }),
   kickViewer: (id: number) => invoke<void>("kick_viewer", { id }),
+  chatSend: (text: string) => invoke<void>("chat_send", { text }),
+  chatSince: (ts: number) => invoke<ChatMsg[]>("chat_since", { ts }),
   getLogs: () => invoke<LogEntry[]>("get_logs"),
   clearLogs: () => invoke<void>("clear_logs"),
 };

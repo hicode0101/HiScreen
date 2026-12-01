@@ -109,6 +109,17 @@ body {
   user-select: none;
 }
 
+/* Floating chat overlay: the native window itself is transparent, so the
+   page background must be dropped and the chat panel paints its own
+   translucent backdrop (see ChatPanel.vue .floating). */
+body.overlay-chat {
+  background: transparent;
+}
+
+body.overlay-chat #app {
+  background: transparent;
+}
+
 #app {
   height: 100%;
 }

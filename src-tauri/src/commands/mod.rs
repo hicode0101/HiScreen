@@ -12,7 +12,9 @@ use tauri::{AppHandle, State};
 use crate::audio;
 use crate::capture;
 use crate::config::{AppConfig, AppState};
-use crate::hub::{now_ms, DisplayMeta, KICK_BAN_DURATION, LogEntry, LogLevel, ViewerEntry};
+use crate::hub::{
+    now_ms, ChatMsg, DisplayMeta, KICK_BAN_DURATION, LogEntry, LogLevel, MAX_CHAT_LEN, ViewerEntry,
+};
 use crate::mic;
 use crate::server;
 use crate::MediaState;
@@ -425,6 +427,32 @@ pub fn kick_viewer(state: State<MediaState>, id: usize) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+// ----------------------------------------------------------------- chat
+
+/// Send a chat message as the host: it joins the shared ring buffer and is
+/// broadcast to every viewer, and the host UI shows it via its own poll.
+#[tauri::command]
+pub fn chat_send(state: State<MediaState>, text: String) -> Result<(), String> {
+    // Same sanitation as the viewer path (server/mod.rs): drop control
+    // characters, trim, cap the length.
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return Ok(());
+    }
+    if text.chars().count() > MAX_CHAT_LEN {
+        return Err(format!("消息过长（最多 {MAX_CHAT_LEN} 字）"));
+    }
+    state.hub.push_chat("host", "host".into(), text);
+    Ok(())
+}
+
+/// Chat messages newer than `ts` for the host UI's incremental poll.
+#[tauri::command]
+pub fn chat_since(state: State<MediaState>, ts: u64) -> Vec<ChatMsg> {
+    state.hub.chat_since(ts)
 }
 
 // ----------------------------------------------------------------- logs

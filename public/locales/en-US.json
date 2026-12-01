@@ -61,6 +61,23 @@
     "noticeFailed": "Failed to send notice",
     "browserHint": "Browser debug mode: viewer features are unavailable"
   },
+  "chat": {
+    "title": "Text Chat",
+    "pin": "Floating chat (chat-only window)",
+    "unpin": "Restore full window",
+    "hostName": "Host",
+    "says": "says:",
+    "welcome": "Welcome {name} to the meeting!",
+    "nickSet": "{ip} set their nickname to {nick}",
+    "nickChange": "{old} ({ip}) changed their nickname to {nick}",
+    "viewAudience": "View the audience list",
+    "emoji": "Insert emoji",
+    "placeholder": "Type a message…",
+    "send": "Send",
+    "empty": "No messages yet",
+    "tooLong": "Message too long (max {n} chars)",
+    "browserHint": "Browser debug mode: chat is unavailable"
+  },
   "network": {
     "title": "Network Settings",
     "service": "Service Status",

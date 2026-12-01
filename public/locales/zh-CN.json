@@ -61,6 +61,23 @@
     "noticeFailed": "通知发送失败",
     "browserHint": "当前为浏览器调试模式，观众功能不可用"
   },
+  "chat": {
+    "title": "文字聊天",
+    "pin": "悬浮聊天（窗口仅显示聊天区）",
+    "unpin": "恢复完整窗口",
+    "hostName": "主讲人",
+    "says": "说：",
+    "welcome": "欢迎 {name} 进入当前会议！",
+    "nickSet": "{ip} 用户设置昵称为 {nick}",
+    "nickChange": "{old} ({ip}) 用户昵称改为 {nick}",
+    "viewAudience": "查看观众列表",
+    "emoji": "插入表情",
+    "placeholder": "输入聊天内容…",
+    "send": "发送",
+    "empty": "暂无聊天消息",
+    "tooLong": "消息过长（最多 {n} 字）",
+    "browserHint": "当前为浏览器调试模式，聊天功能不可用"
+  },
   "network": {
     "title": "网络设置",
     "service": "服务状态",
