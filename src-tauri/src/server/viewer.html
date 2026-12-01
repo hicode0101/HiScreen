@@ -144,6 +144,8 @@
     background: rgba(255, 92, 92, 0.14);
   }
   .tbtn.muted:hover { background: rgba(255, 92, 92, 0.26); }
+  /* the inline-flex display above would beat the UA [hidden] rule otherwise */
+  .tbtn[hidden] { display: none; }
   #volume {
     width: 110px;
     accent-color: var(--accent);
@@ -317,13 +319,13 @@
       <div class="sep"></div>
       <button class="tbtn" id="btn-mute"></button>
       <input type="range" id="volume" min="0" max="100" value="80" />
-      <button class="tbtn" id="btn-level" title="声音电平"></button>
+      <button class="tbtn" id="btn-level" title="声音电平" hidden></button>
       <span class="level" id="audio-level" hidden>
         <span class="level-track"><span class="level-fill" id="level-fill"></span></span>
         <span class="stat opt level-db" id="level-db">— dB</span>
       </span>
       <div class="sep"></div>
-      <button class="tbtn" id="btn-shot" title="截图"></button>
+      <button class="tbtn" id="btn-rot" title="旋转画面"></button>
       <button class="tbtn" id="btn-fs" title="全屏"></button>
     </div>
 
@@ -359,8 +361,7 @@
       unmuted: "关闭声音",
       unmuteHint: "点击工具栏扬声器开启声音",
       notice: "广播通知",
-      saved: "截图已保存",
-      shotFail: "截图失败",
+      rotate: "旋转画面",
       display: "显示器",
       levelShow: "显示声音电平",
       levelHide: "隐藏声音电平",
@@ -382,8 +383,7 @@
       unmuted: "Mute sound",
       unmuteHint: "Click the speaker in the toolbar to enable sound",
       notice: "Broadcast notice",
-      saved: "Screenshot saved",
-      shotFail: "Screenshot failed",
+      rotate: "Rotate view",
       display: "Display",
       levelShow: "Show audio level",
       levelHide: "Hide audio level",
@@ -399,6 +399,7 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var canvas = $("video");
+  var stage = $("stage");
   var ctx = canvas.getContext("2d");
   var pill = $("pill"), pillText = $("pill-text");
   var waiting = $("waiting"), waitingText = $("waiting-text"), connState = $("conn-state");
@@ -409,10 +410,11 @@
     speaker: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.5v5h3.1l4.6 3.9V5.6L7.6 9.5H4.5z"/><path d="M15.5 9.2a4 4 0 0 1 0 5.6M18 6.8a7.4 7.4 0 0 1 0 10.4"/></svg>',
     muted: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.5v5h3.1l4.6 3.9V5.6L7.6 9.5H4.5z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></svg>',
     level: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4.5 12.5v5M12 5.5v12M19.5 9v8.5"/></svg>',
-    camera: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.2c0-1 .8-1.8 1.8-1.8h1.9l1.4-1.9h6.8l1.4 1.9h1.9c1 0 1.8.8 1.8 1.8v8.4c0 1-.8 1.8-1.8 1.8H5.8c-1 0-1.8-.8-1.8-1.8z"/><circle cx="12" cy="12.2" r="3.4"/></svg>',
+    rotate: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>',
     expand: '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>',
   };
-  $("btn-shot").innerHTML = ICONS.camera;
+  $("btn-rot").innerHTML = ICONS.rotate;
+  $("btn-rot").title = I18N[LANG].rotate;
   $("btn-fs").innerHTML = ICONS.expand;
 
   // ---------- state ----------
@@ -424,7 +426,6 @@
   var volume = 0.8;
   var rtt = null;
   var frameCount = 0;
-  var lastShot = null;
 
   // ---------- websocket ----------
   function connect() {
@@ -439,7 +440,9 @@
     ws.onclose = function () {
       ws = null;
       connState.textContent = I18N[LANG].reconnecting;
+      sharing = false; // nothing is streaming while the socket is down
       setPillIdle();
+      renderLevelBtnAvail();
       scheduleReconnect();
     };
     ws.onerror = function () { try { ws.close(); } catch (e) {} };
@@ -530,6 +533,7 @@
           metaFps = msg.fps || 0;
           metaAudio = !!msg.audio;
           updatePill(msg.display);
+          renderLevelBtnAvail(); // level toggle rides sharing + sound-on
           waiting.classList.toggle("hidden", sharing);
           if (sharing && LANG === "zh") waitingText.textContent = I18N.zh.waiting;
           break;
@@ -601,6 +605,7 @@
         canvas.width = img.naturalWidth;
         canvas.height = img.naturalHeight;
         statRes.textContent = img.naturalWidth + "×" + img.naturalHeight;
+        applyRotation(); // the fit-scale depends on the intrinsic size
       }
       ctx.drawImage(img, 0, 0);
       frameCount++;
@@ -650,11 +655,14 @@
 
   // ---------- audio level meter ----------
   // Shows what the host is actually sending: RMS dBFS of the received PCM
-  // (independent of the viewer's own mute/volume). Attack is instant,
+  // (independent of the viewer's own volume). Attack is instant,
   // release decays a few dB per tick; the meter hides after the audio
   // stream goes quiet (no frames for a while, e.g. host stopped sharing).
   // The bar button toggles visibility entirely; the choice persists in
-  // localStorage as a per-viewer preference.
+  // localStorage as a per-viewer preference. The button itself only shows
+  // while a share is live AND the viewer's sound is on — a sound-on
+  // affordance — and hides again when sharing stops, the socket drops,
+  // or the viewer mutes (which also takes the meter bar down).
   var levelWrap = $("audio-level"), levelFill = $("level-fill"), levelDb = $("level-db");
   var curDb = -60, lastAudioAt = 0;
   var LEVEL_IDLE_MS = 500;
@@ -662,6 +670,11 @@
   var levelOn = localStorage.getItem(LEVEL_PREF_KEY) === "1"; // default: off
 
   var btnLevel = $("btn-level");
+  // The toggle only makes sense while a share is live AND the viewer's
+  // sound is on — same gate as the volume slider.
+  function renderLevelBtnAvail() {
+    btnLevel.hidden = !sharing || muted;
+  }
   function renderLevelBtn() {
     btnLevel.innerHTML = ICONS.level;
     btnLevel.classList.toggle("off", !levelOn);
@@ -682,7 +695,7 @@
   if (!levelOn) levelWrap.hidden = true;
 
   function updateLevel(mean2) {
-    if (!levelOn) return;
+    if (!levelOn || muted) return; // muted: meter stays down until sound is on again
     var rms = Math.sqrt(mean2);
     var db = 20 * Math.log10(rms); // log10(0) = -Infinity, clamped below
     curDb = Math.max(-60, Math.min(0, db));
@@ -716,11 +729,13 @@
     btnMute.title = muted ? I18N[LANG].muted : I18N[LANG].unmuted;
     volumeEl.hidden = muted; // the slider only makes sense with sound on
     if (gainNode) gainNode.gain.value = muted ? 0 : volume;
+    renderLevelBtnAvail(); // the level toggle follows the same gate
   }
   btnMute.addEventListener("click", function () {
     muted = !muted;
     if (!muted) ensureAudio();
     renderMute();
+    if (muted) levelWrap.hidden = true; // meter rides the sound state
   });
   volumeEl.addEventListener("input", function () {
     volume = volumeEl.value / 100;
@@ -728,23 +743,36 @@
   });
   renderMute();
 
-  $("btn-shot").addEventListener("click", function () {
-    if (!canvas.width) return;
-    canvas.toBlob(function (blob) {
-      if (!blob) { showToast(I18N[LANG].shotFail); return; }
-      var a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      var d = new Date();
-      var p = function (x) { return (x < 10 ? "0" : "") + x; };
-      a.download = "hiscreen-" + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + ".png";
-      a.click();
-      showToast(I18N[LANG].saved);
-      setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
-    }, "image/png");
+  // ---------- rotation ----------
+  // Cycles the picture 90° clockwise per click; 0° restores the untouched
+  // fit. 90°/270° also rescale so the rotated picture still fills the
+  // stage — a landscape share stays watchable on a portrait phone.
+  var rotDeg = 0;
+  function applyRotation() {
+    if (!rotDeg) {
+      canvas.style.transform = "";
+      return;
+    }
+    var sw = stage.clientWidth, sh = stage.clientHeight;
+    var w = canvas.clientWidth, h = canvas.clientHeight;
+    if (!sw || !sh || !w || !h) return;
+    var s = 1;
+    if (rotDeg % 180) s = Math.min(sw / h, sh / w); // rotated bbox is h×w
+    canvas.style.transform = "rotate(" + rotDeg + "deg) scale(" + s + ")";
+  }
+  $("btn-rot").addEventListener("click", function () {
+    rotDeg = (rotDeg + 90) % 360;
+    applyRotation();
   });
+  // Stage-layout driven refit: window resizes, fullscreen, orientation
+  // changes — more reliable than the window resize event alone.
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(applyRotation).observe(stage);
+  } else {
+    window.addEventListener("resize", applyRotation);
+  }
 
   $("btn-fs").addEventListener("click", function () {
-    var stage = $("stage");
     if (document.fullscreenElement) document.exitFullscreen();
     else stage.requestFullscreen().catch(function () {});
   });
