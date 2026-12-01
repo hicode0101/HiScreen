@@ -138,11 +138,18 @@
   }
   .tbtn:hover { background: rgba(255, 255, 255, 0.09); }
   .tbtn.off { color: var(--text-dim); }
+  /* sound-off state: keep the speaker red and unmistakable */
+  .tbtn.muted {
+    color: #ff5c5c;
+    background: rgba(255, 92, 92, 0.14);
+  }
+  .tbtn.muted:hover { background: rgba(255, 92, 92, 0.26); }
   #volume {
     width: 110px;
     accent-color: var(--accent);
     cursor: pointer;
   }
+  #volume[hidden] { display: none; }
   button { font-family: inherit; }
 
   /* ---------- audio level meter ---------- */
@@ -308,7 +315,7 @@
       <span class="stat opt" id="stat-res-wrap"><span id="stat-res">—</span></span>
       <span class="stat"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M13 3a9 9 0 0 1 8 8M13 8a4.2 4.2 0 0 1 3 4"/><circle cx="4" cy="17" r="2.6"/></svg><span id="stat-rtt">— ms</span></span>
       <div class="sep"></div>
-      <button class="tbtn off" id="btn-mute" title="声音"></button>
+      <button class="tbtn" id="btn-mute"></button>
       <input type="range" id="volume" min="0" max="100" value="80" />
       <button class="tbtn" id="btn-level" title="声音电平"></button>
       <span class="level" id="audio-level" hidden>
@@ -349,6 +356,7 @@
       primary: "主显示器",
       idle: "未在分享",
       muted: "开启声音",
+      unmuted: "关闭声音",
       unmuteHint: "点击工具栏扬声器开启声音",
       notice: "广播通知",
       saved: "截图已保存",
@@ -371,6 +379,7 @@
       primary: "Primary",
       idle: "Not sharing",
       muted: "Enable sound",
+      unmuted: "Mute sound",
       unmuteHint: "Click the speaker in the toolbar to enable sound",
       notice: "Broadcast notice",
       saved: "Screenshot saved",
@@ -650,7 +659,7 @@
   var curDb = -60, lastAudioAt = 0;
   var LEVEL_IDLE_MS = 500;
   var LEVEL_PREF_KEY = "hiscreen-level-meter";
-  var levelOn = localStorage.getItem(LEVEL_PREF_KEY) !== "0"; // default: on
+  var levelOn = localStorage.getItem(LEVEL_PREF_KEY) === "1"; // default: off
 
   var btnLevel = $("btn-level");
   function renderLevelBtn() {
@@ -703,8 +712,9 @@
   var btnMute = $("btn-mute"), volumeEl = $("volume");
   function renderMute() {
     btnMute.innerHTML = muted ? ICONS.muted : ICONS.speaker;
-    btnMute.classList.toggle("off", muted);
-    btnMute.title = I18N[LANG].muted;
+    btnMute.classList.toggle("muted", muted); // red pill while sound is off
+    btnMute.title = muted ? I18N[LANG].muted : I18N[LANG].unmuted;
+    volumeEl.hidden = muted; // the slider only makes sense with sound on
     if (gainNode) gainNode.gain.value = muted ? 0 : volume;
   }
   btnMute.addEventListener("click", function () {
