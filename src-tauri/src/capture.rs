@@ -27,6 +27,9 @@ const TILE: usize = 256;
 /// A full keyframe is forced at this cadence so a viewer that missed tiles
 /// (joined between a cached keyframe and its subscription point) heals.
 const KEYFRAME_INTERVAL: Duration = Duration::from_secs(8);
+/// Minimum spacing between two "encoder failed" log lines: a persistently
+/// failing encoder retries every frame, the log must not.
+const ENC_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Width cap for the host-side preview thumbnails; the persistent grabber
 /// and the session preview publisher must agree.
@@ -157,9 +160,18 @@ fn capture_session(
     let mut h264: Option<H264Stream> = None;
     let mut codec_mode = hub.codec.load(Ordering::Relaxed);
     let mut last_keyframe = Instant::now() - KEYFRAME_INTERVAL;
+    let mut last_enc_err = Instant::now() - ENC_ERR_LOG_INTERVAL;
     loop {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        // A viewer rebuilt its canvas backing store (fullscreen toggle,
+        // resize) and asked for a keyframe. Emit one from the most recent
+        // frame right away: on a static desktop no captured frame would
+        // ever trigger one, and the viewer would stay on its stretched
+        // snapshot indefinitely.
+        if hub.keyframe_requested.swap(false, Ordering::Relaxed) {
+            refresh_keyframe(hub, &mut tiles, &mut h264, &mut last_keyframe);
         }
         // Pick up live quality / fps changes each iteration. frame() polls
         // with a 0 ms internal timeout (WouldBlock when nothing changed),
@@ -247,19 +259,27 @@ fn capture_session(
                     let force_idr = last_keyframe.elapsed() >= KEYFRAME_INTERVAL;
                     let changed = h264.as_ref().unwrap().frame_changed(sdata);
                     if force_idr || changed {
-                        if let Some((au, idr)) = h264.as_mut().unwrap().encode(sdata, force_idr) {
-                            let mut msg = Vec::with_capacity(au.len() + 2);
-                            msg.push(FRAME_VIDEO_H264);
-                            msg.push(if idr { 1 } else { 2 });
-                            msg.extend_from_slice(&au);
-                            let arc: Arc<[u8]> = Arc::from(msg);
-                            if idr {
-                                *hub.last_keyframe.lock().unwrap() = Some(arc.clone());
-                                last_keyframe = Instant::now();
+                        match h264.as_mut().unwrap().encode(sdata, force_idr) {
+                            Ok(Some((au, idr))) => {
+                                publish_h264(hub, au, idr, &mut last_keyframe);
+                                h264.as_mut().unwrap().store_prev(sdata);
                             }
-                            let _ = hub.video.send(arc);
-                            hub.frames_sent.fetch_add(1, Ordering::Relaxed);
-                            h264.as_mut().unwrap().store_prev(sdata);
+                            // Rate-control skip: nothing to send, nothing
+                            // lost (the next changed frame carries it).
+                            Ok(None) => {}
+                            Err(e) => {
+                                // Drop the encoder so the next frame starts a
+                                // fresh session with an IDR, and say so at
+                                // most once in a while instead of per frame.
+                                h264 = None;
+                                if last_enc_err.elapsed() >= ENC_ERR_LOG_INTERVAL {
+                                    last_enc_err = Instant::now();
+                                    hub.log(
+                                        LogLevel::Warn,
+                                        format!("H.264 编码失败，编码器已重建: {e}"),
+                                    );
+                                }
+                            }
                         }
                     }
                 } else {
@@ -294,6 +314,51 @@ fn capture_session(
     }
 }
 
+/// Answer a viewer's keyframe request (`Hub::keyframe_requested`): emit a
+/// keyframe of the pipeline's most recent frame in the active codec and
+/// broadcast it to everyone. For JPEG the full frame carries every tile
+/// update since the last keyframe, so it is always current. For H.264 it
+/// has to be a *fresh* IDR — the deltas encoded afterwards descend from it,
+/// so re-sending an older IDR would re-base every decoder on a stale
+/// reference and corrupt the picture until the next scheduled IDR.
+fn refresh_keyframe(
+    hub: &Hub,
+    tiles: &mut Option<TileState>,
+    h264: &mut Option<H264Stream>,
+    last_keyframe: &mut Instant,
+) {
+    if let Some(stream) = h264.as_mut() {
+        match stream.encode_prev_idr() {
+            Ok(Some(au)) => publish_h264(hub, au, true, last_keyframe),
+            // Nothing streamed yet: the first real frame is an IDR anyway.
+            Ok(None) => {}
+            Err(e) => hub.log(LogLevel::Warn, format!("H.264 关键帧刷新失败: {e}")),
+        }
+    } else if let Some(state) = tiles.as_mut() {
+        if state.keyed {
+            let prev = std::mem::take(&mut state.prev);
+            state.send_keyframe(hub, &prev);
+            *last_keyframe = Instant::now();
+        }
+    }
+}
+
+/// Frame `[FRAME_VIDEO_H264][kind][au]`, broadcast to every viewer; an IDR
+/// also replaces the cached keyframe that late joiners are seeded from.
+fn publish_h264(hub: &Hub, au: Vec<u8>, idr: bool, last_keyframe: &mut Instant) {
+    let mut msg = Vec::with_capacity(au.len() + 2);
+    msg.push(FRAME_VIDEO_H264);
+    msg.push(if idr { 1 } else { 2 });
+    msg.extend_from_slice(&au);
+    let arc: Arc<[u8]> = Arc::from(msg);
+    if idr {
+        *hub.last_keyframe.lock().unwrap() = Some(arc.clone());
+        *last_keyframe = Instant::now();
+    }
+    let _ = hub.video.send(arc);
+    hub.frames_sent.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Dirty-tile video encoder state: keeps the last streamed frame and, per
 /// frame, emits a `[FRAME_VIDEO_TILES]` batch of JPEG tiles for the regions
 /// that changed — or a full `[FRAME_VIDEO]` keyframe when the frame is new,
@@ -311,6 +376,9 @@ struct TileState {
     /// Scratch buffer for a single tile crop (rows must be contiguous for
     /// the JPEG encoder).
     crop: Vec<u8>,
+    /// A full keyframe went out and `prev` holds real pixels (the zeroed
+    /// buffer of a fresh state must never be streamed as a black frame).
+    keyed: bool,
 }
 
 impl TileState {
@@ -322,6 +390,7 @@ impl TileState {
             tiles_y: 0,
             prev: Vec::new(),
             crop: Vec::with_capacity(TILE * TILE * 4),
+            keyed: false,
         };
         t.regrid(w, h);
         t
@@ -333,6 +402,7 @@ impl TileState {
         self.tiles_x = (w + TILE - 1) / TILE;
         self.tiles_y = (h + TILE - 1) / TILE;
         self.prev = vec![0u8; w * h * 4];
+        self.keyed = false;
     }
 
     fn quality(hub: &Hub) -> u8 {
@@ -467,6 +537,7 @@ impl TileState {
         }
         self.prev.clear();
         self.prev.extend_from_slice(cur);
+        self.keyed = true;
         let mut msg = Vec::with_capacity(jpeg.len() + 1);
         msg.push(FRAME_VIDEO);
         msg.extend_from_slice(&jpeg);
@@ -773,23 +844,55 @@ impl H264Stream {
     }
 
     /// Encode one BGRA frame into an Annex-B access unit. Returns
-    /// `(au, is_idr)`, or `None` when the encoder produced no output
-    /// (rate-control skip).
-    fn encode(&mut self, cur: &[u8], force_idr: bool) -> Option<(Vec<u8>, bool)> {
+    /// `Ok(Some((au, is_idr)))`, `Ok(None)` when the encoder produced no
+    /// output (rate-control skip), or an error. The scratch YUV buffer is
+    /// put back on every path: losing it once would silence the stream for
+    /// the rest of the session (every later call would find it gone).
+    fn encode(&mut self, cur: &[u8], force_idr: bool) -> io::Result<Option<(Vec<u8>, bool)>> {
+        let Some(mut yuv) = self.yuv.take() else {
+            return Ok(None);
+        };
+        let result = self.encode_yuv(&mut yuv, cur, force_idr);
+        self.yuv = Some(yuv);
+        result
+    }
+
+    fn encode_yuv(
+        &mut self,
+        yuv: &mut I420Frame,
+        cur: &[u8],
+        force_idr: bool,
+    ) -> io::Result<Option<(Vec<u8>, bool)>> {
         if force_idr {
             self.encoder.force_intra_frame();
         }
-        let mut yuv = self.yuv.take()?;
         bgra_to_i420(cur, self.w, self.h, &mut yuv.data);
-        let bs = self.encoder.encode(&yuv).ok()?;
+        let bs = self
+            .encoder
+            .encode(yuv)
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         let idr = matches!(bs.frame_type(), FrameType::IDR | FrameType::I);
         let mut out = Vec::with_capacity(32 * 1024);
         bs.write_vec(&mut out);
-        self.yuv = Some(yuv);
         if out.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some((out, idr))
+        Ok(Some((out, idr)))
+    }
+
+    /// IDR of the last streamed frame (`prev`): what a viewer's keyframe
+    /// request is answered with (see `refresh_keyframe`). OpenH264 honours
+    /// the forced intra flag even when the frame is identical to the one
+    /// just encoded, so a static desktop still gets a real IDR. `Ok(None)`
+    /// before the first frame was streamed.
+    fn encode_prev_idr(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.prev.is_empty() {
+            return Ok(None);
+        }
+        let prev = std::mem::take(&mut self.prev);
+        let result = self.encode(&prev, true);
+        self.prev = prev;
+        Ok(result?.map(|(au, _)| au))
     }
 }
 
@@ -873,8 +976,8 @@ mod h264_tests {
     }
 
     /// Encode smoke test: the first frame is an IDR whose Annex-B output
-    /// starts with SPS/PPS, an unchanged frame produces nothing, a changed
-    /// one produces a delta, and the forced-IDR path re-keys on demand.
+    /// starts with SPS/PPS, an unchanged frame is never an IDR, a changed
+    /// one is output, and the forced-IDR path re-keys on demand.
     #[test]
     fn encode_idr_delta_and_forced_idr() {
         let (w, h) = (64usize, 48usize);
@@ -885,7 +988,10 @@ mod h264_tests {
             frame_b[i * 4] = if i % 8 < 4 { 40 } else { 220 };
         }
 
-        let (au1, idr1) = stream.encode(&frame_a, true).expect("first frame encodes");
+        let (au1, idr1) = stream
+            .encode(&frame_a, true)
+            .expect("first frame encodes")
+            .expect("first frame is output");
         assert!(idr1, "first output must be an IDR");
         assert!(au1.len() > 8);
         // Annex-B start code, then SPS (NAL type 7 = 0x67) right after it.
@@ -896,31 +1002,185 @@ mod h264_tests {
         assert!(!stream.frame_changed(&frame_a));
         // Unchanged frame: rate control may or may not emit output; if it
         // does, it must not be an IDR.
-        if let Some((_, idr)) = stream.encode(&frame_a, false) {
+        if let Some((_, idr)) = stream.encode(&frame_a, false).expect("encodes") {
             assert!(!idr);
         }
 
         stream.store_prev(&frame_a);
-        let (au3, idr3) = stream.encode(&frame_b, false).expect("changed frame encodes");
+        let (au3, idr3) = stream
+            .encode(&frame_b, false)
+            .expect("changed frame encodes")
+            .expect("changed frame is output");
         assert!(au3.len() > 4);
-
-        // Every IDR the encoder emits must lead with SPS/PPS — the viewer's
-        // WebCodecs path reconfigures from that in-band data.
+        // Usually a delta — but OpenH264 may treat the large change as a
+        // scene change and emit an intra frame on its own. That is fine
+        // either way: the frame type (not our schedule) decides the wire
+        // kind byte, and every intra frame must lead with SPS/PPS — the
+        // viewer's WebCodecs path reconfigures from that in-band data.
         if idr3 {
             assert_eq!(&au3[0..4], &[0, 0, 0, 1]);
             assert_eq!(au3[4] & 0x1f, 7, "SPS must lead the IDR access unit");
         }
 
-        // Force an IDR on a further-changed frame (an identical frame is a
-        // rate-control skip and can swallow the intra flag).
-        let mut frame_c = frame_a.clone();
+        // Force an IDR on a further-changed frame.
+        let mut frame_c = frame_b.clone();
         for i in 0..w * h {
             frame_c[i * 4 + 1] = if i % 8 < 4 { 30 } else { 230 };
         }
-        let (au4, idr4) = stream.encode(&frame_c, true).expect("forced IDR encodes");
-        if idr4 {
-            assert_eq!(&au4[0..4], &[0, 0, 0, 1]);
-            assert_eq!(au4[4] & 0x1f, 7, "SPS must lead the IDR access unit");
+        let (au4, idr4) = stream
+            .encode(&frame_c, true)
+            .expect("forced IDR encodes")
+            .expect("forced IDR is output");
+        assert!(idr4, "the forced intra flag must yield an IDR");
+        assert_eq!(&au4[0..4], &[0, 0, 0, 1]);
+        assert_eq!(au4[4] & 0x1f, 7, "SPS must lead the IDR access unit");
+
+        // The scratch YUV buffer survived every path above: the stream is
+        // still live (losing it once used to silence it for good).
+        stream.store_prev(&frame_c);
+        let mut frame_d = frame_c.clone();
+        frame_d[0] ^= 0xff;
+        assert!(
+            stream.encode(&frame_d, false).expect("encodes").is_some(),
+            "encoder must keep producing after a full sequence"
+        );
+    }
+
+    /// `encode_prev_idr` (the keyframe refresh served to viewers) must give
+    /// a real IDR even when the last frame is identical to what the encoder
+    /// just produced — a static desktop is exactly that case — and must
+    /// leave `prev` intact for the change detection that follows.
+    #[test]
+    fn rekey_is_an_idr_even_on_a_static_frame() {
+        let (w, h) = (64usize, 48usize);
+        let mut stream = H264Stream::new(w, h, 500_000, 30);
+        let mut frame = vec![128u8; w * h * 4];
+        for i in 0..w * h {
+            frame[i * 4] = if i % 8 < 4 { 40 } else { 220 };
+        }
+        assert!(stream.encode(&frame, true).expect("encodes").is_some());
+        stream.store_prev(&frame);
+        let au = stream
+            .encode_prev_idr()
+            .expect("rekey encodes")
+            .expect("static desktop must still get an IDR");
+        assert_eq!(&au[0..4], &[0, 0, 0, 1]);
+        assert_eq!(au[4] & 0x1f, 7, "the refresh must be an IDR");
+        assert!(!stream.frame_changed(&frame), "prev must survive the refresh");
+    }
+
+    /// Decoded luma plane of one frame (OpenH264's own decoder stands in
+    /// for the viewer's WebCodecs decoder), kept with its stride.
+    struct Luma {
+        data: Vec<u8>,
+        stride: usize,
+    }
+
+    impl Luma {
+        /// Mean luma over a rectangle (inset from the frame edges).
+        fn rect_mean(&self, x0: usize, x1: usize, y0: usize, y1: usize) -> f32 {
+            let mut sum = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    sum += self.data[y * self.stride + x] as u64;
+                }
+            }
+            sum as f32 / ((x1 - x0) * (y1 - y0)) as f32
         }
     }
+
+    /// Decode access units in order: each one's luma plane (None when it
+    /// produced no picture) plus the number of decoder errors.
+    fn decode_lumas<'a>(aus: &[&'a [u8]]) -> (Vec<Option<Luma>>, usize) {
+        let mut decoder = openh264::decoder::Decoder::new().expect("decoder");
+        let mut out = Vec::new();
+        let mut errors = 0usize;
+        for au in aus {
+            let mut luma = None;
+            for packet in openh264::nal_units(au) {
+                match decoder.decode(packet) {
+                    Ok(Some(yuv)) => {
+                        luma = Some(Luma {
+                            data: yuv.y().to_vec(),
+                            stride: yuv.strides().0,
+                        })
+                    }
+                    Ok(None) => {}
+                    Err(_) => errors += 1,
+                }
+            }
+            out.push(luma);
+        }
+        (out, errors)
+    }
+
+    /// Why keyframe refreshes must be *fresh* IDRs. Three frames: A gray,
+    /// B = A with a black left half, C = B with a white right half; the
+    /// encoder streams A (IDR), B, C. A viewer that re-decodes the cached
+    /// IDR of A in front of C re-bases its decoder on the gray picture: C
+    /// was encoded as a delta of B, so its unchanged left half decodes as
+    /// gray instead of black (the classic "stale IDR" corruption). The
+    /// refresh produced by `encode_prev_idr` (an IDR of B) decodes C right.
+    #[test]
+    fn stale_idr_corrupts_following_deltas_but_a_fresh_idr_does_not() {
+        let (w, h) = (64usize, 48usize);
+        let mut a = vec![128u8; w * h * 4];
+        for px in a.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut b = a.clone();
+        let mut c = b.clone();
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if x < w / 2 {
+                    b[i] = 0;
+                    b[i + 1] = 0;
+                    b[i + 2] = 0; // black
+                    c[i] = 0;
+                    c[i + 1] = 0;
+                    c[i + 2] = 0;
+                } else {
+                    c[i] = 255;
+                    c[i + 1] = 255;
+                    c[i + 2] = 255; // white
+                }
+            }
+        }
+
+        let mut enc = H264Stream::new(w, h, 2_000_000, 30);
+        let (au_a, idr_a) = enc.encode(&a, true).unwrap().unwrap();
+        assert!(idr_a);
+        enc.store_prev(&a);
+        let (au_b, idr_b) = enc.encode(&b, false).unwrap().unwrap();
+        assert!(!idr_b);
+        enc.store_prev(&b);
+        let idr_b = enc.encode_prev_idr().unwrap().expect("IDR of B");
+        assert_eq!(idr_b[4] & 0x1f, 7);
+        let (au_c, idr_c) = enc.encode(&c, false).unwrap().unwrap();
+        assert!(!idr_c);
+
+        let (fresh, errors) = decode_lumas(&[&au_a, &au_b, &idr_b, &au_c]);
+        assert_eq!(errors, 0);
+        let last = fresh[3].as_ref().expect("C decodes");
+        let (left, right) = (
+            last.rect_mean(4, w / 2 - 4, 4, h - 4),
+            last.rect_mean(w / 2 + 4, w - 4, 4, h - 4),
+        );
+        // Limited-range luma: black ≈ 16, white ≈ 235.
+        assert!(left < 40.0, "fresh IDR: C's left half must be black, got {left}");
+        assert!(right > 200.0, "fresh IDR: C's right half must be white, got {right}");
+
+        // Same stream, but the viewer re-decoded the cached IDR of A
+        // (what a plain keyframe resend used to hand out).
+        let (stale, errors) = decode_lumas(&[&au_a, &au_b, &au_a, &au_c]);
+        let last = stale[3].as_ref();
+        let stale_left = last.map(|l| l.rect_mean(4, w / 2 - 4, 4, h - 4));
+        let corrupt = errors > 0 || stale_left.map(|m| m > 90.0).unwrap_or(true);
+        assert!(
+            corrupt,
+            "re-decoding the stale IDR must break the next delta (errors {errors}, left mean {stale_left:?})"
+        );
+    }
 }
+

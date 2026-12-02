@@ -28,6 +28,7 @@ function onPort(value: number | null): void {
 }
 
 async function savePort(): Promise<void> {
+  const prevPort = settings.port;
   settings.port = clampPort(portDraft.value);
   portDraft.value = settings.port;
   saving.value = true;
@@ -35,8 +36,14 @@ async function savePort(): Promise<void> {
     await persistSettings();
     await applyPort();
     message.success(t("network.portApplied"));
-  } catch {
-    message.error(t("network.portFailed"));
+  } catch (e) {
+    // The backend refused the port (already in use) and left the previous
+    // server running: put the old value back everywhere, disk included,
+    // so a typo is neither persisted nor shown as applied.
+    message.error(`${t("network.portFailed")}${e ? ": " + String(e) : ""}`);
+    settings.port = prevPort;
+    portDraft.value = prevPort;
+    await persistSettings();
   } finally {
     saving.value = false;
   }

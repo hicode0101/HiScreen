@@ -46,7 +46,9 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // Load persisted settings once and share them via managed state.
-            let cfg = AppConfig::load(app.handle())?;
+            // A damaged config.json is replaced by the defaults instead of
+            // failing the launch; the hub logs it as soon as it exists.
+            let (cfg, cfg_warning) = AppConfig::load(app.handle())?;
             app.manage(AppState {
                 config: std::sync::Mutex::new(cfg.clone()),
             });
@@ -58,6 +60,9 @@ pub fn run() {
             // distribution makes WebCodecs available to viewers). The user
             // may switch to JPEG at runtime; the choice is not persisted.
             hub.codec.store(hub::CODEC_H264, Ordering::Relaxed);
+            if let Some(warning) = cfg_warning {
+                hub.log(LogLevel::Warn, warning);
+            }
             app.manage(MediaState {
                 hub: hub.clone(),
                 server: std::sync::Mutex::new(ServerHandle::offline()),
@@ -83,25 +88,19 @@ pub fn run() {
             // the server never half-starts on a bad TLS pair; the log tells
             // the user to fix the paths and apply in network settings.
             if cfg.serverAutoStart {
-                let tls = match cfg.tls_source() {
-                    Ok(t) => Some(t),
-                    Err(e) => {
-                        hub.log(LogLevel::Error, format!("网络服务未启动: {e}"));
-                        None
+                let started = AppConfig::data_dir(app.handle())
+                    .and_then(|dir| cfg.tls_source(&dir))
+                    .and_then(|tls| server::start(hub.clone(), cfg.port, tls));
+                match started {
+                    Ok(handle) => {
+                        let addr = handle
+                            .addr
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| format!("0.0.0.0:{}", cfg.port));
+                        *app.state::<MediaState>().server.lock().unwrap() = handle;
+                        hub.log(LogLevel::Success, format!("网络服务已启动: {addr}"));
                     }
-                };
-                if let Some(tls) = tls {
-                    match server::start(hub.clone(), cfg.port, tls) {
-                        Ok(handle) => {
-                            let addr = handle
-                                .addr
-                                .map(|a| a.to_string())
-                                .unwrap_or_else(|| format!("0.0.0.0:{}", cfg.port));
-                            *app.state::<MediaState>().server.lock().unwrap() = handle;
-                            hub.log(LogLevel::Success, format!("网络服务已启动: {addr}"));
-                        }
-                        Err(e) => hub.log(LogLevel::Error, format!("网络服务启动失败: {e}")),
-                    }
+                    Err(e) => hub.log(LogLevel::Error, format!("网络服务未启动: {e}")),
                 }
             }
 

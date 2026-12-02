@@ -262,15 +262,16 @@ export async function stopShare(): Promise<void> {
   }
 }
 
-/** Apply the configured port to a running server (restart) or start it. */
+/**
+ * Apply the configured port: start the server, or restart it on the new
+ * port. Rejects when the backend refuses (port already in use, unusable
+ * TLS pair) — the backend keeps the previously running server up in that
+ * case, and the caller is expected to put the old value back.
+ */
 export async function applyPort(): Promise<void> {
   if (!isTauri()) return;
-  try {
-    await api.serverStart(settings.port);
-    await refreshStatus();
-  } catch {
-    // Errors surface via the event log.
-  }
+  await api.serverStart(settings.port);
+  await refreshStatus();
 }
 
 export function selectDisplay(id: number): void {

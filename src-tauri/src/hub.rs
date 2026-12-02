@@ -25,6 +25,18 @@ pub fn valid_nick(nick: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Longest OS / browser label kept from a viewer's hello (they only feed the
+/// host UI tooltips and the log; the field is client-supplied and unbounded).
+pub const MAX_AGENT_LEN: usize = 32;
+
+/// Shorten a client-supplied label to `MAX_AGENT_LEN` characters.
+pub fn clip_agent(s: &str) -> String {
+    match s.char_indices().nth(MAX_AGENT_LEN) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
+}
+
 /// Chat length cap in Unicode chars (emoji count as one each); enforced
 /// after the sender's text has been trimmed and stripped of control chars.
 pub const MAX_CHAT_LEN: usize = 300;
@@ -32,6 +44,10 @@ pub const MAX_CHAT_LEN: usize = 300;
 pub const CHAT_RATE_MAX: usize = 5;
 /// Time window for the viewer chat flood gate.
 pub const CHAT_RATE_WINDOW: Duration = Duration::from_secs(5);
+/// Nickname-change flood gate: every accepted change announces itself to the
+/// whole chat room and the host log, so it is limited like chat (looser).
+pub const NICK_RATE_MAX: usize = 3;
+pub const NICK_RATE_WINDOW: Duration = Duration::from_secs(10);
 /// Chat history ring-buffer size (served to late joiners and the host UI).
 pub const MAX_CHAT_LOG: usize = 100;
 
@@ -225,6 +241,12 @@ pub struct ViewerEntry {
     pub nick: Mutex<String>,
     /// Recent chat send times for the viewer flood gate (`allow_chat`).
     pub chat_times: Mutex<VecDeque<Instant>>,
+    /// Recent nickname-change times (`allow_nick`).
+    pub nick_times: Mutex<VecDeque<Instant>>,
+    /// The hello (OS · browser identification) is honoured once per
+    /// connection: every repeat would re-announce the join to the chat room
+    /// and re-log the identification.
+    pub hello_seen: AtomicBool,
     pub audio_on: AtomicBool,
     pub latency_ms: AtomicU32,
     pub since_ms: u64,
@@ -250,19 +272,37 @@ impl ViewerEntry {
     }
 
     /// Flood gate for viewer chat: at most `CHAT_RATE_MAX` messages per
-    /// `CHAT_RATE_WINDOW`. Slides over recent send times; host messages
-    /// never pass through here.
+    /// `CHAT_RATE_WINDOW`. Host messages never pass through here.
     pub fn allow_chat(&self) -> bool {
-        let mut times = self.chat_times.lock().unwrap();
+        Self::flood_gate(
+            &mut self.chat_times.lock().unwrap(),
+            CHAT_RATE_MAX,
+            CHAT_RATE_WINDOW,
+        )
+    }
+
+    /// Flood gate for nickname changes (`NICK_RATE_MAX` per
+    /// `NICK_RATE_WINDOW`): each accepted change is announced to the room.
+    pub fn allow_nick(&self) -> bool {
+        Self::flood_gate(
+            &mut self.nick_times.lock().unwrap(),
+            NICK_RATE_MAX,
+            NICK_RATE_WINDOW,
+        )
+    }
+
+    /// Sliding-window gate over recent event times; records the event when
+    /// it is admitted.
+    fn flood_gate(times: &mut VecDeque<Instant>, max: usize, window: Duration) -> bool {
         let now = Instant::now();
         while let Some(front) = times.front() {
-            if now.duration_since(*front) > CHAT_RATE_WINDOW {
+            if now.duration_since(*front) > window {
                 times.pop_front();
             } else {
                 break;
             }
         }
-        if times.len() >= CHAT_RATE_MAX {
+        if times.len() >= max {
             return false;
         }
         times.push_back(now);
@@ -322,6 +362,11 @@ pub struct Hub {
     /// following tile updates reconstruct on top of it. Refreshed on every
     /// emitted keyframe (session start, size change, periodic, full-screen).
     pub last_keyframe: Mutex<Option<Arc<[u8]>>>,
+    /// A viewer rebuilt its canvas and asked for a keyframe (`resend`): the
+    /// capture loop emits a fresh one from its last frame at its next
+    /// iteration — even on a static desktop, where no captured frame would
+    /// trigger one — and clears the flag.
+    pub keyframe_requested: AtomicBool,
     /// ABR ladder ceilings, written by the controller task. The effective
     /// stream parameters are min(user setting, ladder value) read at the
     /// point of use, so the UI sliders keep working at every level.
@@ -383,6 +428,7 @@ impl Hub {
             fps: AtomicU32::new(fps),
             quality: AtomicU32::new(quality),
             last_keyframe: Mutex::new(None),
+            keyframe_requested: AtomicBool::new(false),
             ladder_fps: AtomicU32::new(60), // unconstrained until ABR lowers it
             ladder_quality: AtomicU32::new(100),
             ladder_max_width: AtomicU32::new(STREAM_MAX_WIDTH),
@@ -670,6 +716,8 @@ mod chat_tests {
             addr: "192.168.0.9".into(),
             nick: Mutex::new(String::new()),
             chat_times: Mutex::new(VecDeque::new()),
+            nick_times: Mutex::new(VecDeque::new()),
+            hello_seen: AtomicBool::new(false),
             audio_on: AtomicBool::new(true),
             latency_ms: AtomicU32::new(0),
             since_ms: 0,
@@ -718,5 +766,21 @@ mod chat_tests {
         assert_eq!(j["text"], "bobby");
         // Both are visible through the incremental poll like any chat line.
         assert_eq!(hub.chat_since(0).len(), 2);
+    }
+
+    /// Client-supplied OS / browser labels are cut to MAX_AGENT_LEN
+    /// characters (never bytes, so multi-byte text cannot be split), and
+    /// short labels pass through untouched.
+    #[test]
+    fn agent_labels_are_clipped_on_char_boundaries() {
+        assert_eq!(clip_agent("Chrome"), "Chrome");
+        assert_eq!(clip_agent(""), "");
+        let long: String = std::iter::repeat('x').take(MAX_AGENT_LEN + 40).collect();
+        assert_eq!(clip_agent(&long).chars().count(), MAX_AGENT_LEN);
+        // "中文" is 3 bytes per char; the cut must not land inside one.
+        let cjk: String = std::iter::repeat('中').take(MAX_AGENT_LEN + 5).collect();
+        let clipped = clip_agent(&cjk);
+        assert_eq!(clipped.chars().count(), MAX_AGENT_LEN);
+        assert!(clipped.chars().all(|c| c == '中'));
     }
 }

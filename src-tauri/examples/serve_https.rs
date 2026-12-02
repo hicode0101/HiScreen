@@ -4,7 +4,8 @@
 //! Starts a REAL capture/sharing session (JPEG or H.264) on the primary
 //! display, so the served viewer page exercises the full production path.
 //! With cert/key paths, the server presents that domain certificate instead
-//! of the startup-generated self-signed one. Runs for 10 minutes.
+//! of a self-signed one (not persisted here, unlike the app). Runs for 10
+//! minutes.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -22,7 +23,7 @@ fn main() {
     let key_path = args.next();
     let tls = match (cert_path, key_path) {
         (Some(cert), Some(key)) => TlsSource::Pem { cert_path: cert, key_path: key },
-        _ => TlsSource::SelfSigned,
+        _ => TlsSource::SelfSigned { store: None },
     };
     let hub = Arc::new(Hub::new(30, 85, false, false));
     hub.codec.store(

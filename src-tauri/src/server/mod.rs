@@ -1,9 +1,11 @@
-//! Embedded HTTP + WebSocket server that web viewers connect to.
+//! Embedded HTTPS + WebSocket server that web viewers connect to.
 //!
-//! Served over HTTPS with a startup-generated self-signed certificate:
-//! WebCodecs (the viewer's H.264 hard decode) is a secure-context-only API,
-//! and a plain `http://<lan-ip>` page never gets it. Browsers show their
-//! one-click "certificate not trusted" override on first visit.
+//! Served over TLS. The default certificate is self-signed and persisted in
+//! the app data directory (generated on first use): WebCodecs (the viewer's
+//! H.264 hard decode) is a secure-context-only API, and a plain
+//! `http://<lan-ip>` page never gets it. Browsers show their one-click
+//! "certificate not trusted" override on the first visit; a CA-signed pair
+//! can be configured instead (see `TlsSource::Pem`).
 //!
 //! Routes:
 //! - `GET /`     — the self-contained viewer page (embedded below).
@@ -12,13 +14,16 @@
 //! - `GET /health` — trivial liveness probe.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
-use axum::response::Html;
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse};
 use axum::routing::get;
 use axum::Router;
 use bytes::Bytes;
@@ -27,7 +32,6 @@ use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HttpBuilder;
 use hyper_util::service::TowerToHyperService;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tower::ServiceExt;
@@ -35,8 +39,8 @@ use tower::ServiceExt;
 mod tls;
 
 use crate::hub::{
-    now_ms, valid_nick, Hub, LogLevel, PwFail, ViewerEntry, MAX_CHAT_LEN, PW_BAN_DURATION,
-    PW_MAX_FAILS, STREAM_MAX_WIDTH,
+    clip_agent, now_ms, valid_nick, Hub, LogLevel, PwFail, ViewerEntry, MAX_CHAT_LEN,
+    PW_BAN_DURATION, PW_MAX_FAILS, STREAM_MAX_WIDTH,
 };
 
 const VIEWER_HTML: &str = include_str!("viewer.html");
@@ -47,6 +51,9 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
 /// Grace period for draining frames after a rejected connection closes, so
 /// the close completes as a FIN instead of a reset (see `close_gracefully`).
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Pause after a failed `accept()` before retrying: a persistent error
+/// (socket exhaustion) must not turn into a hot loop.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// Handle to a running server instance (port + graceful shutdown trigger).
 pub struct ServerHandle {
@@ -56,6 +63,9 @@ pub struct ServerHandle {
     /// can tell a mere same-port re-apply from a certificate change.
     pub tls: TlsSource,
     shutdown: Option<oneshot::Sender<()>>,
+    /// Signalled by the listener task once it has dropped its listener, so
+    /// a same-port restart can bind the moment `stop` returns.
+    released: Option<oneshot::Receiver<()>>,
 }
 
 impl ServerHandle {
@@ -63,8 +73,9 @@ impl ServerHandle {
         Self {
             port: 0,
             addr: None,
-            tls: TlsSource::SelfSigned,
+            tls: TlsSource::SelfSigned { store: None },
             shutdown: None,
+            released: None,
         }
     }
 
@@ -72,10 +83,18 @@ impl ServerHandle {
         self.addr.is_some()
     }
 
-    /// Trigger graceful shutdown (the listener task finishes on its own).
-    pub fn stop(&mut self) {
+    /// Trigger graceful shutdown and wait for the port to be released. The
+    /// stop is logged here rather than from the listener task, so the entry
+    /// always precedes the "started" line of a replacement server instead
+    /// of racing it.
+    pub fn stop(&mut self, hub: &Hub) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
+            // A vanished task (panic) drops the sender: also "released".
+            if let Some(rx) = self.released.take() {
+                let _ = rx.blocking_recv();
+            }
+            hub.log(LogLevel::Info, "网络服务已停止");
         }
         self.addr = None;
     }
@@ -83,130 +102,182 @@ impl ServerHandle {
 
 /// TLS material the server should present. `Pem` lets the user plug in a
 /// real domain certificate (CA-signed, no browser warning on viewers);
-/// `SelfSigned` is the zero-config default (one-click browser override).
+/// `SelfSigned` is the zero-config default (one-click browser override),
+/// persisted at `store` when a path is given.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TlsSource {
-    SelfSigned,
+    SelfSigned {
+        store: Option<PathBuf>,
+    },
     /// `(certificate chain PEM path, private key PEM path)`
     Pem { cert_path: String, key_path: String },
 }
 
-/// Bind and spawn the axum server task; blocks briefly for the bind result.
-pub fn start(hub: Arc<Hub>, port: u16, tls_source: TlsSource) -> Result<ServerHandle, String> {
-    // Millisecond-scale ECDSA generation / small-file reads — safe to do
-    // synchronously so a failure surfaces as a clean error instead of a
-    // half-started server.
-    let (certs, key_der) = match &tls_source {
-        TlsSource::SelfSigned => {
-            let (cert, key) = tls::self_signed_cert()?;
-            (
-                vec![CertificateDer::from(cert)],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
-            )
+impl TlsSource {
+    /// The app's own self-signed certificate, kept in the data directory
+    /// so it survives restarts.
+    pub fn self_signed_persisted(data_dir: &Path) -> Self {
+        TlsSource::SelfSigned {
+            store: Some(data_dir.join(tls::SELF_SIGNED_STORE)),
         }
-        TlsSource::Pem { cert_path, key_path } => tls::from_pem_files(cert_path, key_path)
-            .map_err(|e| format!("自定义 TLS 证书加载失败: {e}"))?,
-    };
+    }
+}
+
+/// Everything `spawn` needs: the validated TLS configuration plus the
+/// source it came from (kept for the handle). Building this is where bad
+/// material is refused — before a running server is ever stopped.
+pub struct PreparedServer {
+    config: rustls::ServerConfig,
+    tls: TlsSource,
+}
+
+impl PreparedServer {
+    /// The material this server was prepared from (for the restart guard
+    /// that tells a re-apply from a real certificate change).
+    pub fn source(&self) -> &TlsSource {
+        &self.tls
+    }
+}
+
+/// Load the TLS material for `source` and validate it (readable files,
+/// parsable PEM, certificate matching its private key). Errors carry the
+/// user-facing reason.
+pub fn prepare(source: TlsSource) -> Result<PreparedServer, String> {
+    let (certs, key) = tls::load_material(&source)?;
+    let config = tls::server_config(certs, key)?;
+    Ok(PreparedServer { config, tls: source })
+}
+
+/// Bind `port` and spawn the accept loop; blocks briefly for the bind
+/// result, so a taken port is reported here instead of asynchronously.
+pub fn spawn(hub: Arc<Hub>, port: u16, prepared: PreparedServer) -> Result<ServerHandle, String> {
+    let PreparedServer { config, tls } = prepared;
+    let config = Arc::new(config);
     let (bound_tx, bound_rx) = oneshot::channel::<Result<SocketAddr, String>>();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let (released_tx, released_rx) = oneshot::channel::<()>();
     let hub2 = hub.clone();
 
     tauri::async_runtime::spawn(async move {
-        match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+        let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
             Ok(listener) => {
                 let addr = listener.local_addr().ok();
                 let _ = bound_tx.send(Ok(addr.expect("bound listener has an addr")));
-                let app = Router::new()
-                    .route(
-                        "/",
-                        // no-store: the page is tiny and is rebuilt into the
-                        // binary on every release — a cached stale viewer
-                        // page (missing newer features) is far worse than
-                        // re-fetching a few tens of KB.
-                        get(|| async { ([("cache-control", "no-store")], Html(VIEWER_HTML)) }),
-                    )
-                    .route("/health", get(|| async { "ok" }))
-                    .route("/ws", get(ws_route))
-                    .with_state(hub2.clone());
-
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
-                let server_config = rustls::ServerConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .expect("default protocol versions")
-                    .with_no_client_auth()
-                    .with_single_cert(certs, key_der)
-                    .expect("validated TLS material must build a server config");
-                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
-                let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
-
-                let mut stop_rx = stop_rx;
-                loop {
-                    tokio::select! {
-                        _ = &mut stop_rx => break,
-                        accepted = listener.accept() => match accepted {
-                            Ok((tcp, remote_addr)) => {
-                                // TCP_NODELAY on every connection: media frames
-                                // must not sit in Nagle-sized batches (20 ms
-                                // audio chunks and tile updates are latency-
-                                // critical; TLS records make it worse).
-                                let _ = tcp.set_nodelay(true);
-                                let tls = acceptor.clone();
-                                let make_service = make_service.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    // Handshake failures here are normal: a
-                                    // scanner, a stray plain-HTTP client, or a
-                                    // viewer tab that closed mid-negotiation.
-                                    let tls_stream = match tls.accept(tcp).await {
-                                        Ok(s) => s,
-                                        Err(_) => return,
-                                    };
-                                    let tower_service = make_service
-                                        .oneshot(remote_addr)
-                                        .await
-                                        .expect("infallible make service");
-                                    let service = TowerToHyperService::new(tower_service);
-                                    let _ = HttpBuilder::new(TokioExecutor::new())
-                                        .serve_connection_with_upgrades(
-                                            TokioIo::new(tls_stream),
-                                            service,
-                                        )
-                                        .await;
-                                });
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                }
-                hub2.log(LogLevel::Info, "网络服务已停止");
+                listener
             }
             Err(e) => {
                 let _ = bound_tx.send(Err(format!("端口 {port} 绑定失败: {e}")));
+                let _ = released_tx.send(());
+                return;
+            }
+        };
+        let app = Router::new()
+            .route(
+                "/",
+                // no-store: the page is tiny and is rebuilt into the
+                // binary on every release — a cached stale viewer
+                // page (missing newer features) is far worse than
+                // re-fetching a few tens of KB.
+                get(|| async { ([("cache-control", "no-store")], Html(VIEWER_HTML)) }),
+            )
+            .route("/health", get(|| async { "ok" }))
+            .route("/ws", get(ws_route))
+            .with_state(hub2.clone());
+
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+
+        let mut stop_rx = stop_rx;
+        // Accept errors are routinely transient (a client resetting
+        // mid-handshake, a brief socket shortage): logging one and
+        // retrying is right; giving up here used to leave a server
+        // that still reported "running" while accepting nothing.
+        let mut last_accept_err: Option<Instant> = None;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => match accepted {
+                    Ok((tcp, remote_addr)) => {
+                        last_accept_err = None;
+                        // TCP_NODELAY on every connection: media frames
+                        // must not sit in Nagle-sized batches (20 ms
+                        // audio chunks and tile updates are latency-
+                        // critical; TLS records make it worse).
+                        let _ = tcp.set_nodelay(true);
+                        let tls = acceptor.clone();
+                        let make_service = make_service.clone();
+                        tauri::async_runtime::spawn(async move {
+                            // Handshake failures here are normal: a
+                            // scanner, a stray plain-HTTP client, or a
+                            // viewer tab that closed mid-negotiation.
+                            let tls_stream = match tls.accept(tcp).await {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            };
+                            let tower_service = make_service
+                                .oneshot(remote_addr)
+                                .await
+                                .expect("infallible make service");
+                            let service = TowerToHyperService::new(tower_service);
+                            let _ = HttpBuilder::new(TokioExecutor::new())
+                                .serve_connection_with_upgrades(
+                                    TokioIo::new(tls_stream),
+                                    service,
+                                )
+                                .await;
+                        });
+                    }
+                    Err(e) => {
+                        // One line per five seconds at most: a stuck
+                        // condition retries every 200 ms.
+                        let now = Instant::now();
+                        let due = last_accept_err
+                            .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(5));
+                        if due {
+                            last_accept_err = Some(now);
+                            hub2.log(LogLevel::Warn, format!("接受连接出错（将重试）: {e}"));
+                        }
+                        tokio::time::sleep(ACCEPT_RETRY_DELAY).await;
+                    }
+                }
             }
         }
+        // The listener is closed here, before the release signal goes out:
+        // a same-port restart may bind the moment `stop` returns.
+        drop(listener);
+        let _ = released_tx.send(());
     });
 
     match bound_rx.blocking_recv() {
         Ok(Ok(addr)) => Ok(ServerHandle {
             port,
             addr: Some(addr),
-            tls: tls_source,
+            tls,
             shutdown: Some(stop_tx),
+            released: Some(released_rx),
         }),
         Ok(Err(e)) => Err(e),
         Err(_) => Err("服务任务意外退出".into()),
     }
 }
 
+/// Convenience for callers that have no running server to protect: prepare
+/// the material, then spawn.
+pub fn start(hub: Arc<Hub>, port: u16, source: TlsSource) -> Result<ServerHandle, String> {
+    spawn(hub, port, prepare(source)?)
+}
+
 /// ABR quality-ladder table: `(fps, quality, max_width)` ceilings per level.
+/// L0 is "the user's own settings" — the hub starts there (60 fps / 100 %
+/// ceilings, `Hub::new`) and the UI sliders show exactly those, so stepping
+/// back up to L0 must restore them; an L0 below the user's settings would
+/// silently cap a 60 fps / 100 % session after a single ABR round trip.
 /// Ordered by perceptual cost: JPEG quality drops first (a gradual softness,
 /// the cheapest trade), then fps (mild jerkiness), and only last the
 /// resolution (an upscale blur). Resolution stays at the display cap through
-/// L2 so a network wobble costs sharpness, never layout size. L0 caps at
-/// 30 fps / q85: 60 fps at q100 makes full-screen changes out-encode the
-/// capture loop (a stutter the "better" settings cause themselves), while
-/// the step to 4:4:4 chroma needs the headroom.
+/// L2 so a network wobble costs sharpness, never layout size.
 const LADDER: [(u32, u32, u32); 5] = [
-    (30, 85, STREAM_MAX_WIDTH),
+    (60, 100, STREAM_MAX_WIDTH),
     (30, 70, STREAM_MAX_WIDTH),
     (20, 55, STREAM_MAX_WIDTH),
     (15, 45, 1280),
@@ -247,6 +318,19 @@ pub async fn abr_controller(hub: Arc<Hub>) {
 
         let frames_now = hub.frames_sent.load(Ordering::Relaxed);
         let viewers = hub.viewers.lock().unwrap().clone();
+        // Nobody is watching: back to L0 right away. Otherwise the last
+        // weak link's level lingers, and the next viewer to join starts on
+        // a degraded stream that takes tens of seconds to climb back.
+        if viewers.is_empty() {
+            prev.clear();
+            good = 0;
+            bad = 0;
+            if level != 0 {
+                level = 0;
+                apply_ladder(&hub, level, 0);
+            }
+            continue;
+        }
         let mut unhealthy = false;
         let mut win_bytes = 0u64;
         for v in &viewers {
@@ -372,11 +456,53 @@ pub fn qr_svg(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Cross-site WebSocket hijacking guard. Browsers send `Origin` with every
+/// WebSocket handshake and enforce no same-origin policy on it, so without
+/// this check any web page opened on the LAN (or on the host itself) could
+/// connect to `/ws` and receive the screen. The viewer page is served from
+/// this very server, so its origin's authority equals the request's host;
+/// everything else is refused. Requests without an `Origin` header (curl
+/// and other non-browser clients) are left alone.
+fn ws_origin_allowed(origin: Option<&str>, host: Option<&str>) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    // Browsers always send a serialised origin (scheme://host[:port]); a
+    // bare "null" (sandboxed frame, file://) or anything unparsable is not
+    // our page.
+    let Ok(origin) = origin.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    let Some(origin) = origin.authority().map(|a| a.as_str().to_ascii_lowercase()) else {
+        return false;
+    };
+    let Ok(host) = host.unwrap_or_default().parse::<Authority>() else {
+        return false;
+    };
+    origin == host.as_str().to_ascii_lowercase()
+}
+
 async fn ws_route(
     ws: WebSocketUpgrade,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
 ) -> axum::response::Response {
+    let origin = headers.get(axum::http::header::ORIGIN).and_then(|v| v.to_str().ok());
+    let host = headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok());
+    if !ws_origin_allowed(origin, host) {
+        // Rate-limited: a page that keeps retrying must not flood the log.
+        static LAST_WARN_MS: AtomicU64 = AtomicU64::new(0);
+        let now = now_ms();
+        if now.saturating_sub(LAST_WARN_MS.load(Ordering::Relaxed)) >= 5_000 {
+            LAST_WARN_MS.store(now, Ordering::Relaxed);
+            hub.log(
+                LogLevel::Warn,
+                format!("已拒绝跨站 WebSocket 连接（来源 {}）: {}", origin.unwrap_or("-"), addr.ip()),
+            );
+        }
+        return (StatusCode::FORBIDDEN, "forbidden").into_response();
+    }
     ws.on_upgrade(move |socket| viewer_socket(socket, hub, addr.ip()))
 }
 
@@ -441,6 +567,8 @@ async fn viewer_socket(socket: WebSocket, hub: Arc<Hub>, ip: IpAddr) {
         addr: ip.to_string(),
         nick: Mutex::new(String::new()),
         chat_times: Mutex::new(std::collections::VecDeque::new()),
+        nick_times: Mutex::new(std::collections::VecDeque::new()),
+        hello_seen: AtomicBool::new(false),
         audio_on: AtomicBool::new(true),
         latency_ms: AtomicU32::new(0),
         since_ms: now_ms(),
@@ -695,16 +823,23 @@ fn handle_control(
     };
     match v.get("type").and_then(|t| t.as_str()) {
         Some("hello") => {
-            let os = v.get("os").and_then(|x| x.as_str()).unwrap_or("Unknown");
-            let browser = v.get("browser").and_then(|x| x.as_str()).unwrap_or("Browser");
-            *entry.os.lock().unwrap() = os.to_string();
-            *entry.browser.lock().unwrap() = browser.to_string();
+            // Honoured once per connection: every repeat would re-announce
+            // the join to the whole chat room and re-log the identification.
+            if entry.hello_seen.swap(true, Ordering::Relaxed) {
+                return;
+            }
+            // Client-supplied labels: cut to a sane length before they reach
+            // the host UI tooltips and the log.
+            let os = clip_agent(v.get("os").and_then(|x| x.as_str()).unwrap_or("Unknown"));
+            let browser = clip_agent(v.get("browser").and_then(|x| x.as_str()).unwrap_or("Browser"));
             // The viewer page restores a saved nickname on reconnect and
             // sends it with the hello — same rules as the mid-session change.
             if let Some(nick) = v.get("nick").and_then(|x| x.as_str()) {
                 apply_nick(hub, entry, nick);
             }
             hub.log(LogLevel::Info, format!("观众识别: {os} · {browser} ({})", entry.addr));
+            *entry.os.lock().unwrap() = os;
+            *entry.browser.lock().unwrap() = browser;
             // Connection established: announce the join to the whole chat
             // room. The name follows the just-applied nickname, falling back
             // to the IP; clients render the localized welcome line.
@@ -719,6 +854,11 @@ fn handle_control(
             hub.push_chat("system", who, String::new());
         }
         Some("nick") => {
+            // Flood gate first: every accepted change is announced to the
+            // whole room and logged, so a viewer must not spray them.
+            if !entry.allow_nick() {
+                return;
+            }
             let nick = v.get("nick").and_then(|x| x.as_str()).unwrap_or("");
             let old = entry.nick_ref().to_string();
             apply_nick(hub, entry, nick);
@@ -769,14 +909,16 @@ fn handle_control(
         }
         Some("resend") => {
             // The viewer recreated its canvas backing store (fullscreen
-            // toggle, window resize) — the browser cleared the bitmap, and
-            // on a static desktop no tiles would flow to repaint it until
-            // the next periodic keyframe. Unicast the cached keyframe to
-            // just this connection so the picture restores immediately.
+            // toggle, window resize) and needs a full frame. Ask the capture
+            // loop for a keyframe of its most recent frame instead of
+            // unicasting the cache: the cache predates every tile update
+            // since the last keyframe (stale on a static desktop), and for
+            // H.264 it is an *old* IDR — the deltas that follow it were
+            // encoded against later pictures, so re-feeding it would
+            // corrupt the picture until the next scheduled IDR. The capture
+            // loop broadcasts a fresh keyframe at its next iteration.
             if hub.share.lock().unwrap().sharing {
-                if let Some(kf) = hub.last_keyframe.lock().unwrap().clone() {
-                    let _ = reply_tx.send(Message::Binary(Bytes::from_owner(kf)));
-                }
+                hub.keyframe_requested.store(true, Ordering::Relaxed);
             }
         }
         Some("ping") => {
@@ -821,8 +963,8 @@ mod nick_tests {
     use super::*;
     use std::collections::VecDeque;
 
-    /// Minimal ViewerEntry for nickname tests (only the fields apply_nick
-    /// touches matter; the counters stay zeroed).
+    /// Minimal ViewerEntry for the handler tests (only the fields the
+    /// control handlers touch matter; the counters stay zeroed).
     fn test_entry() -> Arc<ViewerEntry> {
         Arc::new(ViewerEntry {
             id: 1,
@@ -831,6 +973,8 @@ mod nick_tests {
             addr: "192.168.1.10".into(),
             nick: Mutex::new(String::new()),
             chat_times: Mutex::new(VecDeque::new()),
+            nick_times: Mutex::new(VecDeque::new()),
+            hello_seen: AtomicBool::new(false),
             audio_on: AtomicBool::new(true),
             latency_ms: AtomicU32::new(0),
             since_ms: now_ms(),
@@ -841,6 +985,100 @@ mod nick_tests {
             lagged_total: AtomicU32::new(0),
             kick: tokio::sync::mpsc::unbounded_channel().0,
         })
+    }
+
+    /// Feed one control message through the real handler (the reply channel
+    /// is drained by nobody, as a closed socket would).
+    fn control(hub: &Hub, entry: &Arc<ViewerEntry>, msg: serde_json::Value) {
+        let (reply_tx, _reply_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+        handle_control(hub, entry, &msg.to_string(), &reply_tx);
+    }
+
+    fn log_texts(hub: &Hub) -> Vec<String> {
+        hub.logs.lock().unwrap().iter().map(|l| l.msg.clone()).collect()
+    }
+
+    /// The hello is honoured once: a repeat neither re-logs the
+    /// identification nor re-announces the join to the chat room (a viewer
+    /// spamming hello used to flood both).
+    #[test]
+    fn hello_is_honoured_once_per_connection() {
+        let hub = Arc::new(Hub::new(30, 85, false, false));
+        let entry = test_entry();
+        let hello = |os: &str| {
+            serde_json::json!({ "type": "hello", "os": os, "browser": "Chrome", "nick": "" })
+        };
+        control(&hub, &entry, hello("Windows"));
+        control(&hub, &entry, hello("macOS"));
+        control(&hub, &entry, hello("Linux"));
+        assert_eq!(entry.os.lock().unwrap().as_str(), "Windows", "first hello wins");
+        assert_eq!(hub.chat_since(0).len(), 1, "exactly one welcome line");
+        assert_eq!(
+            log_texts(&hub).iter().filter(|m| m.starts_with("观众识别")).count(),
+            1
+        );
+    }
+
+    /// OS / browser labels are client-supplied: a huge value is cut to
+    /// MAX_AGENT_LEN characters before it is stored or logged.
+    #[test]
+    fn hello_labels_are_clipped() {
+        let hub = Arc::new(Hub::new(30, 85, false, false));
+        let entry = test_entry();
+        let long: String = std::iter::repeat('A').take(5_000).collect();
+        control(&hub, &entry, serde_json::json!({ "type": "hello", "os": long, "browser": "Chrome" }));
+        assert_eq!(entry.os.lock().unwrap().chars().count(), crate::hub::MAX_AGENT_LEN);
+        assert!(log_texts(&hub).iter().all(|m| m.len() < 200), "log must not carry the full label");
+    }
+
+    /// Nickname changes are rate-limited like chat: the flood gate stops the
+    /// fourth change inside the window before anything is announced.
+    #[test]
+    fn nick_changes_are_rate_limited() {
+        let hub = Arc::new(Hub::new(30, 85, false, false));
+        let entry = test_entry();
+        for name in ["a1", "a2", "a3", "a4"] {
+            control(&hub, &entry, serde_json::json!({ "type": "nick", "nick": name }));
+        }
+        assert_eq!(entry.nick.lock().unwrap().as_str(), "a3", "the fourth change is dropped");
+        let announces = hub
+            .chat_since(0)
+            .iter()
+            .filter(|m| m.role == "system" && m.kind.is_some())
+            .count();
+        assert_eq!(announces, 3);
+    }
+
+    /// A keyframe request from a viewer reaches the capture loop (and does
+    /// nothing while nothing is shared).
+    #[test]
+    fn resend_requests_a_fresh_keyframe_only_while_sharing() {
+        let hub = Arc::new(Hub::new(30, 85, false, false));
+        let entry = test_entry();
+        control(&hub, &entry, serde_json::json!({ "type": "resend" }));
+        assert!(!hub.keyframe_requested.load(Ordering::Relaxed));
+        hub.share.lock().unwrap().sharing = true;
+        control(&hub, &entry, serde_json::json!({ "type": "resend" }));
+        assert!(hub.keyframe_requested.load(Ordering::Relaxed));
+    }
+
+    /// The WebSocket endpoint only accepts connections from pages this
+    /// server itself served: any other origin (a site open on the LAN that
+    /// guessed the host) is refused, non-browser clients without an Origin
+    /// header pass.
+    #[test]
+    fn ws_origin_must_match_the_host() {
+        // Same host, any case, with or without the default port notation.
+        assert!(ws_origin_allowed(Some("https://192.168.1.9:7870"), Some("192.168.1.9:7870")));
+        assert!(ws_origin_allowed(Some("https://Screen.Example.com:7870"), Some("screen.example.com:7870")));
+        // Another site, another port on the same machine, or "null".
+        assert!(!ws_origin_allowed(Some("https://evil.example"), Some("192.168.1.9:7870")));
+        assert!(!ws_origin_allowed(Some("https://192.168.1.9:8080"), Some("192.168.1.9:7870")));
+        assert!(!ws_origin_allowed(Some("null"), Some("192.168.1.9:7870")));
+        assert!(!ws_origin_allowed(Some("https://192.168.1.9:7870"), None));
+        // curl & friends send no Origin.
+        assert!(ws_origin_allowed(None, Some("192.168.1.9:7870")));
+        assert!(ws_origin_allowed(None, None));
     }
 
     fn log_levels(hub: &Hub) -> Vec<LogLevel> {

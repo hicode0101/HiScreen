@@ -1273,11 +1273,14 @@
       bh = Math.round(bh * k);
     }
     if (canvas.width !== bw || canvas.height !== bh) {
-      // Resizing the backing store wipes the bitmap. On a static desktop no
-      // tiles would flow to repaint it, so a fullscreen toggle used to go
-      // dark until the next periodic keyframe. Snapshot the old picture and
-      // stretch it over the new size for instant continuity; the host
-      // resends a fresh keyframe (below) to restore full sharpness.
+      // Resizing the backing store wipes the bitmap. Snapshot the old picture
+      // and stretch it over the new size for instant continuity, then ask the
+      // host for a keyframe to restore full sharpness (scheduleResend, see
+      // below). That covers both codecs the same way: the host emits a
+      // keyframe of its most recent frame, which also works on a fully
+      // static desktop where nothing else would flow. (Re-decoding an old
+      // cached IDR here instead looked instant but re-based the decoder on a
+      // stale reference, corrupting every delta until the next keyframe.)
       var hadContent = canvas.width && canvas.height;
       if (hadContent) {
         resizeTmp.width = canvas.width;
@@ -1292,16 +1295,7 @@
         ctx.imageSmoothingQuality = "high";
         ctx.drawImage(resizeTmp, 0, 0, bw, bh);
         applySmoothing();
-        // H.264 keeps the latest decoded IDR locally: re-decode it right
-        // now for a single-resample repaint at the new backing — no network
-        // roundtrip, and it works even on a fully static desktop where no
-        // deltas would flow. The host resend stays as the fallback for
-        // codecs without a locally cached full frame (JPEG).
-        if (codecMode === "h264" && h264.lastIdr && h264.decoder && h264.decoder.state === "configured") {
-          decodeH264(h264.lastIdr, true);
-        } else {
-          scheduleResend();
-        }
+        scheduleResend();
       }
     }
     if (canvas.style.width !== cssW + "px" || canvas.style.height !== cssH + "px") {
@@ -1310,11 +1304,13 @@
     }
   }
 
-  // After a backing-store change, ask the host for the cached keyframe
-  // (unicast). Reset-on-change debounce: a drag or fullscreen transition
-  // fires the observer many times — stay silent while the size keeps
-  // moving (the stretched snapshot keeps the picture up) and send one
-  // resend once the size has settled.
+  // After a backing-store change, ask the host for a keyframe. Reset-on-
+  // change debounce: a drag or fullscreen transition fires the observer
+  // many times — stay silent while the size keeps moving (the stretched
+  // snapshot keeps the picture up) and send one request once the size has
+  // settled. The host answers with a keyframe of its most recent frame
+  // (always current, and for H.264 a fresh IDR the following deltas descend
+  // from), broadcast to every viewer.
   var resendTimer = 0, resentBacking = "";
   function scheduleResend() {
     if (resendTimer) clearTimeout(resendTimer);
@@ -1375,9 +1371,7 @@
   // later IDR changes stream parameters — an ABR resolution shift recreates
   // the host encoder, so its first output is a fresh IDR with new SPS.
   var codecMode = "jpeg";
-  // lastIdr: copy of the newest decoded IDR access unit — the raw material
-  // for the instant backing-store restore after a resize (see layoutCanvas).
-  var h264 = { decoder: null, codecStr: "", ts: 0, warned: false, lastIdr: null };
+  var h264 = { decoder: null, codecStr: "", ts: 0, warned: false };
   var codecBanner = $("codec-banner"), codecBannerText = $("codec-banner-text");
 
   function showCodecUnsupported(on) {
@@ -1397,7 +1391,6 @@
         h264.decoder = null;
         h264.codecStr = "";
         h264.ts = 0;
-        h264.lastIdr = null;
       }
     }
   }
@@ -1465,7 +1458,6 @@
     } else if (h264.decoder.decodeQueueSize > 6) {
       configureH264(str);
     }
-    h264.lastIdr = new Uint8Array(au); // copy: source view dies with the message buffer
     decodeH264(au, true);
   }
 

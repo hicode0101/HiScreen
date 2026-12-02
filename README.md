@@ -78,11 +78,11 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 
 **网络与运维**
 
-- 🛡️ **HTTPS 分发**：观众页与 WebSocket 全程 TLS 加密（默认使用启动时生成、覆盖局域网 IP 的自签证书）；也支持在「网络设置」指定合法的域名证书（PEM 证书链 + 私钥路径，支持文件选择对话框），观众端不再出现任何证书警告。自签模式下浏览器首次访问会提示「不安全」，点「高级 → 继续前往」即可。走 HTTPS 是为了满足 WebCodecs 的安全上下文要求——观众端 H.264 硬解只在 HTTPS / localhost 页面可用
+- 🛡️ **HTTPS 分发**：观众页与 WebSocket 全程 TLS 加密（默认使用覆盖局域网 IP 的自签证书：首次启动生成后保存在应用数据目录，之后重启保持不变，观众信任一次即可；仅在主机局域网 IP 变化时重新生成）；也支持在「网络设置」指定合法的域名证书（PEM 证书链 + 私钥路径，支持文件选择对话框），观众端不再出现任何证书警告。自签模式下浏览器首次访问会提示「不安全」，点「高级 → 继续前往」即可。走 HTTPS 是为了满足 WebCodecs 的安全上下文要求——观众端 H.264 硬解只在 HTTPS / localhost 页面可用。自定义证书在应用端口前即完成校验（证书与私钥不匹配会被直接拒绝，不影响正在运行的服务）。WebSocket 仅接受本服务自己页面的连接（Origin 校验），局域网内其他网页无法接入观看
 - 🧱 **防火墙手工配置**：应用不修改系统防火墙；网络设置页提供指引，观众连不上时按提示手工放行端口
 - 🔒 **连接密码**：「网络设置」页开启（会话级开关，默认关闭、每次启动需重新开启），开启自动生成 6 位随机密码（大小写字母 + 数字，剔除易混淆字符），可手工修改（4~6 位英文字母 / 数字）、重新生成、一键复制；开启后观众网页端必须输入正确密码才能连接，连续输错 5 次该 IP 锁定 5 分钟，输入正确立即清零错误计数
 - 📝 **事件日志**：服务启动 / 观众进出 / 分享状态变化全程留痕，支持清空
-- ⚙️ **设置持久化**：端口 / 画质 / 帧率 / 音频 / 麦克风设备与音量 / 自动开始分享 / TLS 证书路径等全部保存于 `config.json`（连接密码与编码模式为会话级状态，不写入配置文件——编码模式每次启动默认 H.264）
+- ⚙️ **设置持久化**：端口 / 画质 / 帧率 / 音频 / 麦克风设备与音量 / 自动开始分享 / TLS 证书路径等全部保存于 `config.json`（写入采用临时文件 + 原子替换；文件损坏时自动恢复默认设置并把原文件备份为 `config.json.corrupt`，不会导致无法启动）（连接密码与编码模式为会话级状态，不写入配置文件——编码模式每次启动默认 H.264）
 
 **界面（继承脚手架基座）**
 
@@ -224,7 +224,7 @@ HiScreen/
       ├─ commands/mod.rs          # 全部 Tauri 命令（displays/server/share/chat/notice/password/logs）
       └─ server/
          ├─ mod.rs                # axum + rustls HTTPS 服务（自签证书/观众会话/密码认证/IP 封禁/心跳/踢除/ABR 阶梯/聊天室）
-         ├─ tls.rs                # 启动时生成自签 HTTPS 证书（WebCodecs 要求安全上下文）
+         ├─ tls.rs                # 自签 HTTPS 证书（首次生成后持久化在应用数据目录）与自定义 PEM 证书的加载 / 校验（WebCodecs 要求安全上下文）
          └─ viewer.html           # 自包含观众页（视频/音频/电平条/统计/群聊/昵称/旋转/锐利切换/全屏/通知/断连与慢网横幅/保持唤醒/WebCodecs H.264 解码）
 ```
 
@@ -234,7 +234,7 @@ HiScreen/
 
 **新增 Tauri 命令（IPC）**：① `src-tauri/src/commands/mod.rs` 写 `#[tauri::command]` → ② `lib.rs` 的 `invoke_handler!` 注册 → ③ `src/lib/tauri.ts` 的 `api` 对象封装，组件内调用。
 
-**调整推流参数**：采集 fps / JPEG 质量经 `Hub` 的原子量实时生效（`update_share_params` 命令）；ABR 阶梯见 `server/mod.rs` 的 `LADDER` 常量（每档为 fps / JPEG 质量 / 最大宽度三元组，`L0` 档分辨率上限 `STREAM_MAX_WIDTH`）；观众页协议见 `server/viewer.html` 头部注释与 `server/mod.rs` 的 `handle_control`。
+**调整推流参数**：采集 fps / JPEG 质量经 `Hub` 的原子量实时生效（`update_share_params` 命令）；ABR 阶梯见 `server/mod.rs` 的 `LADDER` 常量（每档为 fps / JPEG 质量 / 最大宽度三元组，`L0` 即用户设置本身、分辨率上限 `STREAM_MAX_WIDTH`；观众全部离开后自动回到 `L0`，下次不会以降档画质开场）；观众页协议见 `server/viewer.html` 头部注释与 `server/mod.rs` 的 `handle_control`。
 
 **macOS 麦克风权限**：麦克风采集受 macOS TCC 权限管控，`src-tauri/Info.plist` 的 `NSMicrophoneUsageDescription` 必须存在（打包时 Tauri 会自动合并）。权限被拒时 CoreAudio 不报错、只送全零采样（表现为电平恒为 -90 dB），`src/mic_perm.rs` 负责检测并在授权后自动恢复采集。测试请用打包后的 .app（`tauri dev` 运行的裸二进制权限归属终端应用）；改过授权状态可用 `tccutil reset Microphone com.hicode.hiscreen` 重置后再弹窗。
 

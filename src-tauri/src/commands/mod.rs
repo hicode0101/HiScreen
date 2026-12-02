@@ -179,24 +179,40 @@ pub fn server_status(state: State<MediaState>, cfg: State<AppState>) -> ServerSt
 }
 
 /// Start (or restart on a new port / changed TLS material) the embedded
-/// HTTP/WS server.
+/// HTTPS/WS server. Ordered so a failure never costs a working server: the
+/// new material is validated first (a broken certificate pair is refused
+/// while the old server keeps running), and a port *change* binds the new
+/// port before the old listener is stopped (a taken port is reported with
+/// the service still up).
 #[tauri::command]
 pub fn server_start(
     state: State<MediaState>,
     cfg: State<AppState>,
+    app: AppHandle,
     port: u16,
 ) -> Result<(), String> {
     let port = port.clamp(1024, 65535);
-    let tls = cfg.config.lock().unwrap().tls_source()?;
+    let data_dir = AppConfig::data_dir(&app)?;
+    let tls = cfg.config.lock().unwrap().tls_source(&data_dir)?;
+    let prepared = server::prepare(tls)?;
+    let hub = state.hub.clone();
     let mut handle = state.server.lock().unwrap();
-    if handle.running() && handle.port == port && handle.tls == tls {
+    if handle.running() && handle.port == port && handle.tls == *prepared.source() {
         return Ok(());
     }
-    handle.stop();
-    let new_handle = server::start(state.hub.clone(), port, tls)?;
-    state.hub.log(
+    // Same port: the old listener has to release it before the new one can
+    // bind. Different port: bind first, stop afterwards.
+    if handle.running() && handle.port == port {
+        handle.stop(&hub);
+    }
+    let new_handle = server::spawn(hub.clone(), port, prepared)?;
+    handle.stop(&hub); // already stopped on a same-port restart: no-op
+    hub.log(
         LogLevel::Success,
-        format!("网络服务已启动: {}", new_handle.addr.map(|a| a.to_string()).unwrap_or_default()),
+        format!(
+            "网络服务已启动: {}",
+            new_handle.addr.map(|a| a.to_string()).unwrap_or_default()
+        ),
     );
     *handle = new_handle;
     Ok(())
@@ -208,7 +224,7 @@ pub fn server_stop(state: State<MediaState>) -> Result<(), String> {
     if !handle.running() {
         return Ok(());
     }
-    handle.stop();
+    handle.stop(&state.hub);
     Ok(())
 }
 
