@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -57,6 +57,23 @@ pub const FRAME_VIDEO: u8 = 1;
 pub const FRAME_AUDIO: u8 = 2;
 /// Batch of changed-tile JPEGs relative to the previous frame.
 pub const FRAME_VIDEO_TILES: u8 = 3;
+/// One H.264 access unit (Annex-B): `[4][kind u8][au]`, kind 1 = IDR
+/// (carries SPS/PPS), kind 2 = delta frame.
+pub const FRAME_VIDEO_H264: u8 = 4;
+
+/// Video codec selection (`Hub.codec`): JPEG dirty-tile pipeline or the
+/// H.264 (OpenH264) full-frame pipeline decoded via WebCodecs.
+pub const CODEC_JPEG: u8 = 0;
+pub const CODEC_H264: u8 = 1;
+
+/// Wire string for a codec, used in `meta` and the `codec` control message.
+pub fn codec_name(codec: u8) -> &'static str {
+    if codec == CODEC_H264 {
+        "h264"
+    } else {
+        "jpeg"
+    }
+}
 
 /// Width cap for the streamed video. 30 full-resolution JPEGs/s (quality 80:
 /// ~0.5–1 MB per 1080p frame, several MB at 4K) exceed what typical LAN/Wi-Fi
@@ -317,6 +334,11 @@ pub struct Hub {
     pub ladder_level: AtomicU32,
     /// Cumulative count of encoded video messages (keyframes + tile batches).
     pub frames_sent: AtomicU32,
+    /// Video codec in use: `CODEC_JPEG` (dirty-tile JPEG) or `CODEC_H264`
+    /// (full-frame H.264 via OpenH264, decoded with WebCodecs on viewers).
+    /// Switching is host-driven (quality page) and also broadcast as a
+    /// `codec` control message so live viewers swap pipelines in place.
+    pub codec: AtomicU8,
 }
 
 pub fn now_ms() -> u64 {
@@ -366,6 +388,7 @@ impl Hub {
             ladder_max_width: AtomicU32::new(STREAM_MAX_WIDTH),
             ladder_level: AtomicU32::new(0),
             frames_sent: AtomicU32::new(0),
+            codec: AtomicU8::new(CODEC_JPEG),
         }
     }
 
@@ -483,6 +506,7 @@ impl Hub {
             "fps": self.fps.load(Ordering::Relaxed),
             "audio": self.audio_on.load(Ordering::Relaxed),
             "abr": self.ladder_level.load(Ordering::Relaxed),
+            "codec": codec_name(self.codec.load(Ordering::Relaxed)),
         });
         json.to_string()
     }

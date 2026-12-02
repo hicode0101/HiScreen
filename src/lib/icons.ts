@@ -28,6 +28,7 @@ export const icons: Record<string, string> = {
   smile: `<circle cx="12" cy="12" r="8.5"/><path d="M8.7 13.9a4.6 4.6 0 0 0 6.6 0"/><path d="M9.3 9.7h.01M14.7 9.7h.01"/>`,
   copy: `<rect x="8.6" y="8.6" width="11" height="11" rx="1.8"/><path d="M15.4 5.6V5A1.5 1.5 0 0 0 13.9 3.5H5A1.5 1.5 0 0 0 3.5 5v8.9A1.5 1.5 0 0 0 5 15.4h.6"/>`,
   refresh: `<path d="M20 12a8 8 0 1 1-2.3-5.7"/><path d="M20 3.6v4.5h-4.5"/>`,
+  folder: `<path d="M3.5 6.4c0-1 .9-1.9 1.9-1.9h3.9l2 2.4h8.2c1 0 1.9.9 1.9 1.9v8.3c0 1-.9 1.9-1.9 1.9H5.4c-1 0-1.9-.9-1.9-1.9z"/><path d="M3.5 9.2h17"/>`,
   qr: `<rect x="4" y="4" width="6.6" height="6.6" rx="1"/><rect x="13.4" y="4" width="6.6" height="6.6" rx="1"/><rect x="4" y="13.4" width="6.6" height="6.6" rx="1"/><path d="M13.4 13.4h2.8v2.8h-2.8zM17 17h3v3h-3zM13.4 20h1.4"/>`,
 
 

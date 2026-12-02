@@ -38,6 +38,15 @@ pub struct AppConfig {
     /// Start the HTTP/WS server when the app launches
     #[serde(alias = "server_auto_start")]
     pub serverAutoStart: bool,
+    /// Custom TLS certificate chain (PEM, leaf first) file path; empty =
+    /// startup-generated self-signed certificate. Persisted: users set it
+    /// once for a CA-signed domain certificate and viewers stop seeing the
+    /// browser warning.
+    #[serde(default, alias = "tls_cert")]
+    pub tlsCert: String,
+    /// Matching TLS private key (PEM: PKCS#8 / PKCS#1 / SEC1) file path.
+    #[serde(default, alias = "tls_key")]
+    pub tlsKey: String,
 }
 
 impl Default for AppConfig {
@@ -57,6 +66,8 @@ impl Default for AppConfig {
             // the first launch stays instant.
             autoStart: false,
             serverAutoStart: true,
+            tlsCert: String::new(),
+            tlsKey: String::new(),
         }
     }
 }
@@ -68,7 +79,25 @@ impl AppConfig {
         self.quality = self.quality.clamp(1, 100);
         self.fps = self.fps.clamp(5, 60);
         self.micVolume = self.micVolume.clamp(0, 200);
+        // Trim stray whitespace typed around file paths.
+        self.tlsCert = self.tlsCert.trim().to_string();
+        self.tlsKey = self.tlsKey.trim().to_string();
         self
+    }
+
+    /// Resolve the custom TLS pair into a `TlsSource`. `None` = self-signed
+    /// default; exactly one path set is a configuration error (both belong
+    /// together), surfaced to the UI instead of silently ignored.
+    pub fn tls_source(&self) -> Result<crate::server::TlsSource, String> {
+        match (self.tlsCert.is_empty(), self.tlsKey.is_empty()) {
+            (true, true) => Ok(crate::server::TlsSource::SelfSigned),
+            (false, false) => Ok(crate::server::TlsSource::Pem {
+                cert_path: self.tlsCert.clone(),
+                key_path: self.tlsKey.clone(),
+            }),
+            (false, true) => Err("已填写证书路径，但缺少私钥路径——两者必须同时提供".into()),
+            (true, false) => Err("已填写私钥路径，但缺少证书路径——两者必须同时提供".into()),
+        }
     }
 }
 

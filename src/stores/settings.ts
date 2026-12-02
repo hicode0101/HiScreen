@@ -17,6 +17,10 @@ export const settings = reactive({
   fps: 30,
   audio: true,
   showCursor: true,
+  /** Video codec: "h264" (better quality per bit; the launch default) or
+   * "jpeg" (any browser). Session-only like the mic switch: every launch
+   * starts on H.264, the runtime choice is never written to config.json. */
+  videoCodec: "h264" as string,
   micEnabled: false,
   micDevice: "",
   micVolume: 100,
@@ -26,6 +30,10 @@ export const settings = reactive({
   pw: "",
   autoStart: false,
   serverAutoStart: true,
+  /** Custom TLS pair (PEM file paths). Persisted: set once for a real
+   * domain certificate; empty = startup-generated self-signed. */
+  tlsCert: "",
+  tlsKey: "",
 });
 
 /** Clamp helpers kept in one place so all editors agree. */
@@ -41,6 +49,10 @@ export function clampFps(fps: number): number {
 export function clampMicVolume(v: number): number {
   return Math.min(200, Math.max(0, Math.round(v)));
 }
+/** Only the two shipped codecs are valid selections. */
+export function normalizeCodec(codec: unknown): string {
+  return codec === "h264" ? "h264" : "jpeg";
+}
 
 function normalize(cfg: Partial<typeof settings>): void {
   settings.language = normalizeLangOption(cfg.language);
@@ -51,6 +63,9 @@ function normalize(cfg: Partial<typeof settings>): void {
   settings.audio = cfg.audio !== false;
   // Only an explicit false hides the mouse cursor from viewers.
   settings.showCursor = cfg.showCursor !== false;
+  // Codec is session-only: it always starts on H.264 each launch (see the
+  // field comment); `set_video_codec` switches it at runtime.
+  settings.videoCodec = "h264";
   // Mic is session-only: it always starts OFF each launch (privacy default);
   // only the device and volume are remembered.
   settings.micEnabled = false;
@@ -60,6 +75,9 @@ function normalize(cfg: Partial<typeof settings>): void {
   // Opt-in: only an explicit true enables auto-start sharing.
   settings.autoStart = cfg.autoStart === true;
   settings.serverAutoStart = cfg.serverAutoStart !== false;
+  // TLS paths persist; trim so stray spaces don't break file reads.
+  settings.tlsCert = typeof cfg.tlsCert === "string" ? cfg.tlsCert.trim() : "";
+  settings.tlsKey = typeof cfg.tlsKey === "string" ? cfg.tlsKey.trim() : "";
 }
 
 export async function loadSettings(): Promise<void> {
@@ -95,6 +113,8 @@ export async function persistSettings(): Promise<void> {
       micVolume: settings.micVolume,
       autoStart: settings.autoStart,
       serverAutoStart: settings.serverAutoStart,
+      tlsCert: settings.tlsCert,
+      tlsKey: settings.tlsKey,
     });
   } catch {
     // Ignore persistence failures outside Tauri.
@@ -125,6 +145,16 @@ export async function applyMicParams(): Promise<void> {
       settings.micDevice,
       settings.micVolume,
     );
+  } catch {
+    // Outside Tauri — nothing to apply.
+  }
+}
+
+/** Push the video codec selection to the backend capture pipeline. */
+export async function applyCodec(): Promise<void> {
+  if (!settings.loaded) return;
+  try {
+    await api.setVideoCodec(settings.videoCodec);
   } catch {
     // Outside Tauri — nothing to apply.
   }

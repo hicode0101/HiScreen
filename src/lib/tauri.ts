@@ -12,6 +12,9 @@ export interface AppConfig {
   micVolume: number;
   autoStart: boolean;
   serverAutoStart: boolean;
+  /** Custom TLS pair (PEM paths); empty strings = built-in self-signed. */
+  tlsCert: string;
+  tlsKey: string;
 }
 
 export interface DisplayMeta {
@@ -97,6 +100,7 @@ export const api = {
   serverStop: () => invoke<void>("server_stop"),
   updateShareParams: (quality: number, fps: number, audio: boolean, showCursor: boolean) =>
     invoke<void>("update_share_params", { quality, fps, audio, showCursor }),
+  setVideoCodec: (codec: string) => invoke<void>("set_video_codec", { codec }),
   listMics: () => invoke<string[]>("list_mics"),
   getMicLevel: () => invoke<number>("get_mic_level"),
   updateMicParams: (enabled: boolean, device: string, volume: number) =>

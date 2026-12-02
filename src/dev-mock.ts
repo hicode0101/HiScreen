@@ -40,8 +40,8 @@ function mockStatus() {
   return {
     running: true,
     port: 7870,
-    url: "http://192.168.1.10:7870",
-    addresses: ["http://192.168.1.10:7870"],
+    url: "https://192.168.1.10:7870",
+    addresses: ["https://192.168.1.10:7870"],
     qr: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 23 23"><rect width="23" height="23" fill="#fff"/><path fill="#1b1b1b" d="M2 2h5v5H2zM16 2h5v5h-5zM2 16h5v5H2zM4 4h1v1H4zM18 4h1v1h-1zM4 18h1v1H4zM9 9h5v5H9z"/></svg>',
     viewers,
     sharing: false,

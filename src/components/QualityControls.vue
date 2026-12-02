@@ -4,11 +4,13 @@ import { NSelect, NSlider, NSwitch, useMessage } from "naive-ui";
 import { useI18n } from "vue-i18n";
 import { api, isTauri } from "@/lib/tauri";
 import {
+  applyCodec,
   applyMicParams,
   applyShareParams,
   clampFps,
   clampMicVolume,
   clampQuality,
+  normalizeCodec,
   persistSettings,
   settings,
 } from "@/stores/settings";
@@ -57,6 +59,18 @@ function onShowCursor(value: boolean): void {
   settings.showCursor = value;
   void persistSettings();
   void applyShareParams();
+}
+
+const codecOptions = [
+  { label: "H.264", value: "h264" },
+  { label: "JPEG", value: "jpeg" },
+];
+
+function onCodec(value: string): void {
+  settings.videoCodec = normalizeCodec(value);
+  void persistSettings();
+  void applyCodec();
+  message.info(t("quality.codecSwitched"));
 }
 
 // ---------------------------------------------------------------- microphone
@@ -181,6 +195,20 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="quality-controls">
+    <div class="row codec-row">
+      <span class="field-label">{{ t("quality.codec") }}</span>
+      <NSelect
+        class="codec-select"
+        :value="settings.videoCodec"
+        :options="codecOptions"
+        :consistent-menu-width="false"
+        @update:value="onCodec"
+      />
+    </div>
+    <div class="codec-hints">
+      <p class="codec-hint">{{ t("quality.codecHintH264") }}</p>
+      <p class="codec-hint">{{ t("quality.codecHintJpeg") }}</p>
+    </div>
     <div class="row">
       <span class="field-label">{{ t("quality.videoQuality") }}</span>
       <NSlider
@@ -286,6 +314,26 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 14px;
+}
+
+/* Codec picker: same 72px label column, compact select, hint below. */
+.codec-row {
+  margin-bottom: -6px;
+}
+
+.codec-select {
+  width: 200px;
+}
+
+.codec-hints {
+  margin: 0 0 6px 86px;
+}
+
+.codec-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-tertiary);
 }
 
 .field-label {

@@ -13,7 +13,8 @@ use crate::audio;
 use crate::capture;
 use crate::config::{AppConfig, AppState};
 use crate::hub::{
-    now_ms, ChatMsg, DisplayMeta, KICK_BAN_DURATION, LogEntry, LogLevel, MAX_CHAT_LEN, ViewerEntry,
+    codec_name, now_ms, ChatMsg, DisplayMeta, KICK_BAN_DURATION, LogEntry, LogLevel, MAX_CHAT_LEN,
+    ViewerEntry, CODEC_H264, CODEC_JPEG,
 };
 use crate::mic;
 use crate::server;
@@ -127,7 +128,7 @@ impl ViewerInfo {
 pub struct ServerStatus {
     pub running: bool,
     pub port: u16,
-    /// Primary LAN URL, e.g. `http://192.168.1.10:7870`.
+    /// Primary LAN URL, e.g. `https://192.168.1.10:7870`.
     pub url: String,
     /// All reachable LAN addresses (primary first).
     pub addresses: Vec<String>,
@@ -154,7 +155,7 @@ pub fn server_status(state: State<MediaState>, cfg: State<AppState>) -> ServerSt
     let url = addresses
         .first()
         .cloned()
-        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+        .unwrap_or_else(|| format!("https://127.0.0.1:{port}"));
     let viewers = hub
         .viewers
         .lock()
@@ -177,16 +178,22 @@ pub fn server_status(state: State<MediaState>, cfg: State<AppState>) -> ServerSt
     }
 }
 
-/// Start (or restart on a new port) the embedded HTTP/WS server.
+/// Start (or restart on a new port / changed TLS material) the embedded
+/// HTTP/WS server.
 #[tauri::command]
-pub fn server_start(state: State<MediaState>, port: u16) -> Result<(), String> {
+pub fn server_start(
+    state: State<MediaState>,
+    cfg: State<AppState>,
+    port: u16,
+) -> Result<(), String> {
     let port = port.clamp(1024, 65535);
+    let tls = cfg.config.lock().unwrap().tls_source()?;
     let mut handle = state.server.lock().unwrap();
-    if handle.running() && handle.port == port {
+    if handle.running() && handle.port == port && handle.tls == tls {
         return Ok(());
     }
     handle.stop();
-    let new_handle = server::start(state.hub.clone(), port)?;
+    let new_handle = server::start(state.hub.clone(), port, tls)?;
     state.hub.log(
         LogLevel::Success,
         format!("网络服务已启动: {}", new_handle.addr.map(|a| a.to_string()).unwrap_or_default()),
@@ -233,6 +240,27 @@ pub fn update_share_params(
         );
     }
     hub.broadcast_meta();
+}
+
+/// Switch the video codec at runtime ("jpeg" | "h264"). Applies to the
+/// capture loop on its next frame, clears the cached keyframe (it belongs
+/// to the other codec's wire format) and tells live viewers to swap
+/// pipelines. The codec is session-level: every launch starts on H.264
+/// (see lib.rs) and the choice is never written to config.json.
+#[tauri::command]
+pub fn set_video_codec(state: State<MediaState>, codec: String) {
+    let hub = &state.hub;
+    let want = if codec == "h264" { CODEC_H264 } else { CODEC_JPEG };
+    let old = hub.codec.swap(want, Ordering::Relaxed);
+    if old != want {
+        hub.last_keyframe.lock().unwrap().take();
+        state
+            .hub
+            .log(LogLevel::Info, format!("视频编码切换为 {}", codec_name(want)));
+        hub.push_control(
+            serde_json::json!({ "type": "codec", "codec": codec_name(want) }).to_string(),
+        );
+    }
 }
 
 // ------------------------------------------------------------ microphone
@@ -471,7 +499,7 @@ pub fn clear_logs(state: State<MediaState>) {
 fn lan_addresses(port: u16) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(ip) = server::primary_ip() {
-        out.push(format!("http://{ip}:{port}"));
+        out.push(format!("https://{ip}:{port}"));
     }
     out
 }

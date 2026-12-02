@@ -35,6 +35,11 @@ const displayOptions = computed(() =>
 
 const recentLogs = computed(() => share.logs.slice(-5).reverse());
 
+// Current codec mode; reactive so a switch on the quality page shows here.
+const codecLabel = computed(() =>
+  settings.videoCodec === "h264" ? "H.264" : "JPEG",
+);
+
 onMounted(() => {
   void loadPreview(share.selected);
   startPreviewLoop();
@@ -126,6 +131,8 @@ async function refreshSources(): Promise<void> {
                 <span class="value mono">
                   {{ selected ? `${selected.width}×${selected.height}` : "—" }}
                 </span>
+                <span class="field-label codec-label">{{ t("share.codecMode") }}</span>
+                <span class="value mono codec-value">{{ codecLabel }}</span>
               </div>
               <div class="field">
                 <span class="field-label">{{ t("share.fps") }}</span>
@@ -278,6 +285,15 @@ async function refreshSources(): Promise<void> {
 
 .value {
   font-size: 13px;
+}
+
+/* Codec mode sits in the same row as the resolution, set off by a gap. */
+.codec-label {
+  margin-left: 16px;
+}
+
+.codec-value {
+  color: var(--accent);
 }
 
 .mono {

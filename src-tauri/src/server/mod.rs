@@ -1,5 +1,10 @@
 //! Embedded HTTP + WebSocket server that web viewers connect to.
 //!
+//! Served over HTTPS with a startup-generated self-signed certificate:
+//! WebCodecs (the viewer's H.264 hard decode) is a secure-context-only API,
+//! and a plain `http://<lan-ip>` page never gets it. Browsers show their
+//! one-click "certificate not trusted" override on first visit.
+//!
 //! Routes:
 //! - `GET /`     — the self-contained viewer page (embedded below).
 //! - `GET /ws`   — WebSocket carrying JSON control messages (text) and
@@ -16,12 +21,18 @@ use axum::extract::{ConnectInfo, State};
 use axum::response::Html;
 use axum::routing::get;
 use axum::Router;
-use axum::serve::ListenerExt;
 use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as HttpBuilder;
+use hyper_util::service::TowerToHyperService;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::json;
 use tokio::sync::{broadcast, mpsc, oneshot};
+use tower::ServiceExt;
+
+mod tls;
 
 use crate::hub::{
     now_ms, valid_nick, Hub, LogLevel, PwFail, ViewerEntry, MAX_CHAT_LEN, PW_BAN_DURATION,
@@ -41,6 +52,9 @@ const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct ServerHandle {
     pub port: u16,
     pub addr: Option<SocketAddr>,
+    /// The TLS material this instance was started with, so `server_start`
+    /// can tell a mere same-port re-apply from a certificate change.
+    pub tls: TlsSource,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
@@ -49,6 +63,7 @@ impl ServerHandle {
         Self {
             port: 0,
             addr: None,
+            tls: TlsSource::SelfSigned,
             shutdown: None,
         }
     }
@@ -66,8 +81,32 @@ impl ServerHandle {
     }
 }
 
+/// TLS material the server should present. `Pem` lets the user plug in a
+/// real domain certificate (CA-signed, no browser warning on viewers);
+/// `SelfSigned` is the zero-config default (one-click browser override).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TlsSource {
+    SelfSigned,
+    /// `(certificate chain PEM path, private key PEM path)`
+    Pem { cert_path: String, key_path: String },
+}
+
 /// Bind and spawn the axum server task; blocks briefly for the bind result.
-pub fn start(hub: Arc<Hub>, port: u16) -> Result<ServerHandle, String> {
+pub fn start(hub: Arc<Hub>, port: u16, tls_source: TlsSource) -> Result<ServerHandle, String> {
+    // Millisecond-scale ECDSA generation / small-file reads — safe to do
+    // synchronously so a failure surfaces as a clean error instead of a
+    // half-started server.
+    let (certs, key_der) = match &tls_source {
+        TlsSource::SelfSigned => {
+            let (cert, key) = tls::self_signed_cert()?;
+            (
+                vec![CertificateDer::from(cert)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            )
+        }
+        TlsSource::Pem { cert_path, key_path } => tls::from_pem_files(cert_path, key_path)
+            .map_err(|e| format!("自定义 TLS 证书加载失败: {e}"))?,
+    };
     let (bound_tx, bound_rx) = oneshot::channel::<Result<SocketAddr, String>>();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let hub2 = hub.clone();
@@ -89,20 +128,55 @@ pub fn start(hub: Arc<Hub>, port: u16) -> Result<ServerHandle, String> {
                     .route("/health", get(|| async { "ok" }))
                     .route("/ws", get(ws_route))
                     .with_state(hub2.clone());
-                axum::serve(
-                    // TCP_NODELAY on every connection: media frames must
-                    // not sit in Nagle-sized batches (20 ms audio chunks
-                    // and tile updates are latency-critical).
-                    listener.tap_io(|tcp| {
-                        let _ = tcp.set_nodelay(true);
-                    }),
-                    app.into_make_service_with_connect_info::<SocketAddr>(),
-                )
-                .with_graceful_shutdown(async {
-                    let _ = stop_rx.await;
-                })
-                .await
-                .ok();
+
+                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                let server_config = rustls::ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .expect("default protocol versions")
+                    .with_no_client_auth()
+                    .with_single_cert(certs, key_der)
+                    .expect("validated TLS material must build a server config");
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+                let make_service = app.into_make_service_with_connect_info::<SocketAddr>();
+
+                let mut stop_rx = stop_rx;
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        accepted = listener.accept() => match accepted {
+                            Ok((tcp, remote_addr)) => {
+                                // TCP_NODELAY on every connection: media frames
+                                // must not sit in Nagle-sized batches (20 ms
+                                // audio chunks and tile updates are latency-
+                                // critical; TLS records make it worse).
+                                let _ = tcp.set_nodelay(true);
+                                let tls = acceptor.clone();
+                                let make_service = make_service.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    // Handshake failures here are normal: a
+                                    // scanner, a stray plain-HTTP client, or a
+                                    // viewer tab that closed mid-negotiation.
+                                    let tls_stream = match tls.accept(tcp).await {
+                                        Ok(s) => s,
+                                        Err(_) => return,
+                                    };
+                                    let tower_service = make_service
+                                        .oneshot(remote_addr)
+                                        .await
+                                        .expect("infallible make service");
+                                    let service = TowerToHyperService::new(tower_service);
+                                    let _ = HttpBuilder::new(TokioExecutor::new())
+                                        .serve_connection_with_upgrades(
+                                            TokioIo::new(tls_stream),
+                                            service,
+                                        )
+                                        .await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
                 hub2.log(LogLevel::Info, "网络服务已停止");
             }
             Err(e) => {
@@ -115,6 +189,7 @@ pub fn start(hub: Arc<Hub>, port: u16) -> Result<ServerHandle, String> {
         Ok(Ok(addr)) => Ok(ServerHandle {
             port,
             addr: Some(addr),
+            tls: tls_source,
             shutdown: Some(stop_tx),
         }),
         Ok(Err(e)) => Err(e),
@@ -590,8 +665,13 @@ fn remove_viewer(hub: &Hub, entry: &Arc<ViewerEntry>) {
 
 /// Validate and store a viewer nickname. Rejections are logged (the viewer
 /// page filters live, so a rejection there means a hand-crafted message).
+/// An empty nick is the legitimate "not set" state — every fresh viewer's
+/// hello carries it — so it is a silent no-op, never a warning.
 fn apply_nick(hub: &Hub, entry: &Arc<ViewerEntry>, nick: &str) {
     let nick = nick.trim();
+    if nick.is_empty() {
+        return;
+    }
     if !valid_nick(nick) {
         hub.log(
             LogLevel::Warn,
@@ -733,5 +813,76 @@ fn handle_control(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod nick_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// Minimal ViewerEntry for nickname tests (only the fields apply_nick
+    /// touches matter; the counters stay zeroed).
+    fn test_entry() -> Arc<ViewerEntry> {
+        Arc::new(ViewerEntry {
+            id: 1,
+            os: Mutex::new(String::new()),
+            browser: Mutex::new(String::new()),
+            addr: "192.168.1.10".into(),
+            nick: Mutex::new(String::new()),
+            chat_times: Mutex::new(VecDeque::new()),
+            audio_on: AtomicBool::new(true),
+            latency_ms: AtomicU32::new(0),
+            since_ms: now_ms(),
+            arrived_total: AtomicU32::new(0),
+            painted_total: AtomicU32::new(0),
+            dropped_total: AtomicU32::new(0),
+            bytes_total: AtomicU64::new(0),
+            lagged_total: AtomicU32::new(0),
+            kick: tokio::sync::mpsc::unbounded_channel().0,
+        })
+    }
+
+    fn log_levels(hub: &Hub) -> Vec<LogLevel> {
+        hub.logs.lock().unwrap().iter().map(|l| l.level).collect()
+    }
+
+    /// A fresh viewer's hello carries `nick: ""` — the legitimate "not set"
+    /// state. It must be a silent no-op, not a "invalid nick (rejected)"
+    /// warning (which used to fire on every anonymous viewer's connect).
+    #[test]
+    fn empty_nick_is_a_silent_noop() {
+        let hub = Arc::new(Hub::new(30, 85, false, false));
+        let entry = test_entry();
+        apply_nick(&hub, &entry, "");
+        apply_nick(&hub, &entry, "   ");
+        assert_eq!(entry.nick.lock().unwrap().as_str(), "");
+        assert!(
+            log_levels(&hub).into_iter().all(|l| l != LogLevel::Warn),
+            "empty nick must not log a warning"
+        );
+    }
+
+    #[test]
+    fn valid_nick_is_stored_with_info_log() {
+        let hub = Arc::new(Hub::new(30, 85, false, false));
+        let entry = test_entry();
+        apply_nick(&hub, &entry, "Tom_R-01");
+        assert_eq!(entry.nick.lock().unwrap().as_str(), "Tom_R-01");
+        assert!(log_levels(&hub).contains(&LogLevel::Info));
+    }
+
+    #[test]
+    fn invalid_nick_warns_and_keeps_old_nick() {
+        let hub = Arc::new(Hub::new(30, 85, false, false));
+        let entry = test_entry();
+        *entry.nick.lock().unwrap() = "old".into();
+        apply_nick(&hub, &entry, "bad nickname!"); // space + '!' are invalid
+        apply_nick(&hub, &entry, "way-too-long-nick");
+        assert_eq!(entry.nick.lock().unwrap().as_str(), "old");
+        assert_eq!(
+            log_levels(&hub).into_iter().filter(|l| *l == LogLevel::Warn).count(),
+            2
+        );
     }
 }

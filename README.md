@@ -25,7 +25,7 @@
 
 ![主机端界面](docs/screenshots/HiScreen-1.png)
 
-**观众端**（浏览器打开 `http://主机IP:7870` 即看，无需安装客户端）
+**观众端**（浏览器打开 `https://主机IP:7870` 即看，无需安装客户端；首次访问点「高级 → 继续前往」跳过自签证书提示）
 
 ![观众端界面](docs/screenshots/HiScreen-2.png)
 
@@ -35,15 +35,16 @@
 
 ## 简介
 
-HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择要分享的显示器并点击「开始分享」，同一局域网内的任何设备（手机 / 平板 / 电脑）用浏览器访问 `http://主机IP:7870` 即可实时观看画面与收听声音（系统声音 / 麦克风），无需安装任何客户端。
+HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择要分享的显示器并点击「开始分享」，同一局域网内的任何设备（手机 / 平板 / 电脑）用浏览器访问 `https://主机IP:7870` 即可实时观看画面与收听声音（系统声音 / 麦克风），无需安装任何客户端（服务使用自签 HTTPS 证书，首次访问点「高级 → 继续前往」即可）。
 
 ## ✨ 功能特性
 
 **屏幕分享**
 
 - 🖥️ **多显示器选择**：枚举所有物理显示器（分辨率 / 主显示器标记），选择任意一块开始分享，分享中可实时切换
-- 🌐 **浏览器观看**：观众页零依赖（HTTP + WebSocket 自包含页面），视频 JPEG 帧流 + 音频 PCM 流，自动重连
+- 🌐 **浏览器观看**：观众页零依赖（HTTPS + WebSocket 自包含页面），视频 JPEG 帧流 + 音频 PCM 流，自动重连
 - 🎚️ **自适应画质（ABR）**：服务端内置 5 档画质阶梯（帧率 / JPEG 质量 / 分辨率上限），按观感代价排序降级——先降 JPEG 质量、再温和降帧率、最后才降分辨率；根据观众实际到达率与绘制情况自动升降档（带迟滞防抖动），换档实时生效并广播到观众页，无需重启分享
+- 🎬 **双编码模式**：「视频与质量」页可选 **JPEG**（脏区块管线，任何浏览器可看）或 **H.264**（OpenH264 软编 + 观众端 WebCodecs 硬解，同带宽画质更高）；编码模式为会话级选择，**每次启动默认 H.264**；切换即时生效并通知所有观众端原地换管线，静态桌面两种模式都零流量。H.264 需观众浏览器支持 WebCodecs（Chrome / Edge 102+、Firefox 130+），不支持时观众页显示醒目提示
 - 🔊 **系统声音分享**：Windows 通过 WASAPI loopback 采集系统声音；macOS / Linux 优先取 PulseAudio/PipeWire monitor 源（否则麦克风）
 - 🎙️ **麦克风语音分享**：「视频与质量」页开启麦克风（默认关闭、会话级开关，每次启动都不开启），可选设备（下拉 + 刷新按钮）、调节音量（0–200%），绿→黄→红渐变实时电平条试音；开启后与系统声音自动混音推流
 - 🎛️ **画质可调**：视频质量（JPEG 质量 10–100%）与目标帧率（10–60 FPS）实时生效，无需重启分享
@@ -64,7 +65,7 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 - 📐 **显示区恒定**：观众页显示区永远按主机显示器分辨率锁定布局，网速差时降低分辨率等比放大，只降清晰度、不跳动大小
 - 🐢 **慢网提示**：由服务端 ABR 档位直接驱动，网速差时观众页顶部弹出蓝色横幅「当前网速较差，已自动降低画质」，让用户及时了解画质下降原因
 - ⛔ **断连提示**：服务端突然断开时，已连接的观众页顶部显示红色横幅（图标 + 文字），实时显示区同步变灰变暗；重连成功自动恢复
-- 🔆 **保持唤醒**：观众页处于前台时保持设备唤醒（Wake Lock API，纯 HTTP 环境自动退化为静默视频兜底，失败自动重试）；切到其它标签页取消保持，切回自动恢复，避免观看中途设备息屏
+- 🔆 **保持唤醒**：观众页处于前台时保持设备唤醒（Wake Lock API——HTTPS 分发使其普遍可用，不支持的浏览器自动退化为静默视频兜底，失败自动重试）；切到其它标签页取消保持，切回自动恢复，避免观看中途设备息屏
 - 🔄 **画面旋转**：观众可 90° 步进旋转画面（旋转后自适应缩放铺满），方便竖屏场景观看
 - ✨ **锐利 / 平滑切换**：观众可一键切换放大插值方式——平滑插值观感干净，最近邻锐利在接近整数倍放大时小字更清晰（选择持久保存）
 
@@ -77,10 +78,11 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 
 **网络与运维**
 
+- 🛡️ **HTTPS 分发**：观众页与 WebSocket 全程 TLS 加密（默认使用启动时生成、覆盖局域网 IP 的自签证书）；也支持在「网络设置」指定合法的域名证书（PEM 证书链 + 私钥路径，支持文件选择对话框），观众端不再出现任何证书警告。自签模式下浏览器首次访问会提示「不安全」，点「高级 → 继续前往」即可。走 HTTPS 是为了满足 WebCodecs 的安全上下文要求——观众端 H.264 硬解只在 HTTPS / localhost 页面可用
 - 🧱 **防火墙手工配置**：应用不修改系统防火墙；网络设置页提供指引，观众连不上时按提示手工放行端口
 - 🔒 **连接密码**：「网络设置」页开启（会话级开关，默认关闭、每次启动需重新开启），开启自动生成 6 位随机密码（大小写字母 + 数字，剔除易混淆字符），可手工修改（4~6 位英文字母 / 数字）、重新生成、一键复制；开启后观众网页端必须输入正确密码才能连接，连续输错 5 次该 IP 锁定 5 分钟，输入正确立即清零错误计数
 - 📝 **事件日志**：服务启动 / 观众进出 / 分享状态变化全程留痕，支持清空
-- ⚙️ **设置持久化**：端口 / 画质 / 帧率 / 音频 / 麦克风设备与音量 / 自动开始分享等全部保存于 `config.json`（连接密码为会话级状态，不写入配置文件）
+- ⚙️ **设置持久化**：端口 / 画质 / 帧率 / 音频 / 麦克风设备与音量 / 自动开始分享 / TLS 证书路径等全部保存于 `config.json`（连接密码与编码模式为会话级状态，不写入配置文件——编码模式每次启动默认 H.264）
 
 **界面（继承脚手架基座）**
 
@@ -94,19 +96,20 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 | 桌面壳 | Rust、Tauri 2、tauri-plugin-opener |
 | 前端 | Vue 3 `<script setup>`、TypeScript strict、Vite 7、Naive UI 2.x、vue-i18n 11 |
 | 屏幕采集 | scrap 0.5（Windows DXGI / macOS CoreGraphics / Linux X11） |
-| 视频编码 | jpeg-encoder（BGRA → JPEG 4:4:4 无色度下采样，文字边缘不发虚） |
+| 视频编码 | JPEG：jpeg-encoder（BGRA → JPEG 4:4:4 无色度下采样）；H.264：openh264 软编（整数 BT.601 BGRA→I420 转换，屏幕内容调优，码率随质量滑杆联动 ABR 阶梯） |
 | 音频采集 | Windows WASAPI loopback（windows crate 直调）；麦克风 cpal（全平台），开启后与系统声音 20ms 混音推流 |
-| 分发服务 | tokio + axum（HTTP 静态页 + WebSocket 双向流） |
+| 分发服务 | tokio + axum + rustls（HTTPS 自签证书分发静态页 + WebSocket 双向流） |
 
-推流协议：WebSocket 二进制帧，首字节为类型（`1`=JPEG 视频，`2`=i16 48kHz 单声道 PCM 音频，20ms 分片）；控制面为 JSON 文本帧（meta / quality / notice / ping-pong / stats / chat / resend），并含认证握手（need_auth / auth / auth_ok / auth_fail / auth_banned，`auth_banned` 同时承载密码错误锁定与断开观众的 IP 封禁提示，附带剩余秒数）。`meta` 携带显示器信息、音频开关与当前 ABR 档位（`abr`），换档时广播 `{"type":"quality","level":n}`；`resend` 供观众在画布背板重建（全屏切换 / 窗口缩放）后单播索取缓存关键帧，静态画面也能立即恢复清晰度；聊天面为增量拉取（`chat_since` 轮询 + 服务器主动推送 `chat` / `chat_history` / `chat_err`），系统消息为结构化 `{role:"system", kind, from, ip, text}`，由客户端本地化渲染。
+推流协议：WebSocket 二进制帧，首字节为类型（`1`=JPEG 整帧，`3`=脏区块批次，`4`=H.264 Annex-B 访问单元（`[4][1=IDR|2=增量][AU]`），`2`=i16 48kHz 单声道 PCM 音频 ADPCM，20ms 分片）；控制面为 JSON 文本帧（meta / quality / codec / notice / ping-pong / stats / chat / resend），并含认证握手（need_auth / auth / auth_ok / auth_fail / auth_banned，`auth_banned` 同时承载密码错误锁定与断开观众的 IP 封禁提示，附带剩余秒数）。`meta` 携带显示器信息、音频开关、当前编码模式（`codec`）与 ABR 档位（`abr`），换档广播 `{"type":"quality","level":n}`、切编码广播 `{"type":"codec","codec":...}`；观众端 WebCodecs 从 IDR 内嵌 SPS 推导解码器参数（avc1.PPCCLL），SPS 变化（ABR 改分辨率）自动重配置；`resend` 供观众在画布背板重建（全屏切换 / 窗口缩放）后单播索取缓存关键帧，静态画面也能立即恢复清晰度；聊天面为增量拉取（`chat_since` 轮询 + 服务器主动推送 `chat` / `chat_history` / `chat_err`），系统消息为结构化 `{role:"system", kind, from, ip, text}`，由客户端本地化渲染。
 
 ## 📦 环境要求
 
 | 依赖 | 版本 |
 |---|---|
 | Node.js | ≥ 20.19（推荐 22+） |
-| Rust | stable（Windows 需 MSVC toolchain） |
+| Rust | stable（Windows 需 MSVC toolchain；H.264 编码由 openh264-sys 从源码编译，需 C 编译器） |
 | WebView2 | Windows 10/11 通常自带 |
+| 观众浏览器（H.264 模式） | 需支持 WebCodecs（Chrome / Edge 102+、Firefox 130+）；JPEG 模式无要求 |
 | Linux 运行 | 需桌面会话（X11；Wayland 走 XWayland），音频需 PulseAudio/PipeWire |
 
 ## 🚀 快速开始
@@ -122,7 +125,7 @@ npm run tauri:dev
 npm run tauri:build
 ```
 
-**使用流程**：启动 HiScreen → 服务自动监听 `:7870`（可在「网络设置」改端口）→「开始分享」选择显示器并点击开始（默认不自动分享；如需启动即分享，可手动编辑 `config.json` 的 `autoStart`）→ 观众浏览器打开界面上的地址或扫码即可观看（如开启了连接密码，观众需先输入正确密码）→ 需要互动时在聊天面板（或悬浮聊天窗）与观众文字群聊。
+**使用流程**：启动 HiScreen → 服务自动监听 `:7870`（可在「网络设置」改端口）→「开始分享」选择显示器并点击开始（默认不自动分享；如需启动即分享，可手动编辑 `config.json` 的 `autoStart`）→ 观众浏览器打开界面上的地址或扫码即可观看（首次访问会出现自签证书警告，点「高级 → 继续前往」即可；如开启了连接密码，观众还需先输入正确密码）→ 需要互动时在聊天面板（或悬浮聊天窗）与观众文字群聊。
 
 **纯浏览器调试**（不带 Tauri 窗口，后端功能自动降级）：
 
@@ -207,19 +210,22 @@ HiScreen/
    ├─ tauri.conf.json             # productName=HiScreen、devUrl :1530
    ├─ capabilities/default.json   # Tauri 2 权限清单（窗口尺寸/位置/置顶等悬浮窗所需权限）
    ├─ Cargo.toml                  # 版本号唯一来源；lib 名 = HiScreen_lib
+   ├─ examples/gen_h264.rs        # 生成 H.264 测试流文件（mock host 回放，观众页 E2E 测试）
+   ├─ examples/serve_https.rs     # 无 Tauri 壳启动 HTTPS 服务（TLS 链路 E2E 测试）
    └─ src/
       ├─ main.rs                  # HiScreen_lib::run()
       ├─ lib.rs                   # Builder：MediaState 托管 + 命令注册 + 混音器 + 服务自启动
       ├─ config.rs                # AppConfig：主题/语言/端口/画质/帧率/音频/麦克风设备与音量/自动分享
       ├─ hub.rs                   # 共享中枢：广播通道/观众注册表/聊天记录环/日志环/分享状态/ABR 档位/连接密码与 IP 封禁
-      ├─ capture.rs               # 屏幕枚举/采集线程/JPEG 编码/预览缩略图
+      ├─ capture.rs               # 屏幕枚举/采集线程/双编码管线（JPEG 脏区块 + H.264 整帧）/BGRA→I420 转换/预览缩略图
       ├─ cursor.rs                # 鼠标光标 GDI 合成（Windows，推流帧叠加）
       ├─ audio.rs                 # 音频采集（WASAPI loopback / cpal）+ 重采样分片 + 系统声/麦克风混音
       ├─ mic.rs                   # 麦克风采集（cpal 全平台）：设备枚举/音量/电平表
       ├─ commands/mod.rs          # 全部 Tauri 命令（displays/server/share/chat/notice/password/logs）
       └─ server/
-         ├─ mod.rs                # axum HTTP + WebSocket 服务（观众会话/密码认证/IP 封禁/心跳/踢除/ABR 阶梯/聊天室）
-         └─ viewer.html           # 自包含观众页（视频/音频/电平条/统计/群聊/昵称/旋转/锐利切换/全屏/通知/断连与慢网横幅/保持唤醒）
+         ├─ mod.rs                # axum + rustls HTTPS 服务（自签证书/观众会话/密码认证/IP 封禁/心跳/踢除/ABR 阶梯/聊天室）
+         ├─ tls.rs                # 启动时生成自签 HTTPS 证书（WebCodecs 要求安全上下文）
+         └─ viewer.html           # 自包含观众页（视频/音频/电平条/统计/群聊/昵称/旋转/锐利切换/全屏/通知/断连与慢网横幅/保持唤醒/WebCodecs H.264 解码）
 ```
 
 ## 📖 常见开发指南

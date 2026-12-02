@@ -55,6 +55,82 @@ function openInBrowser(): void {
   if (share.status.url) void openExternal(share.status.url);
 }
 
+// ---------------------------------------------------------------- https tls
+
+const tlsCertDraft = ref(settings.tlsCert);
+const tlsKeyDraft = ref(settings.tlsKey);
+const tlsSaving = ref(false);
+
+/**
+ * Cross-platform parent directory of an absolute file path: the native file
+ * dialogs return platform-native paths (Windows `C:\a\b.pem`, macOS/Linux
+ * `/a/b.pem`), so both separators must be handled; the result is only used
+ * as the dialog's starting folder, never joined manually.
+ */
+function parentDir(path: string): string | undefined {
+  const i = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+  return i > 0 ? path.slice(0, i) : undefined;
+}
+
+/** Open a native file picker for one TLS PEM file and fill the draft. */
+async function browseTlsFile(which: "cert" | "key"): Promise<void> {
+  const current = which === "cert" ? tlsCertDraft.value : tlsKeyDraft.value;
+  try {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      title: t(which === "cert" ? "network.tlsBrowseCert" : "network.tlsBrowseKey"),
+      filters: [{ name: t("network.tlsPemFiles"), extensions: ["pem", "crt", "cer", "key"] }],
+      // Start in the folder of the current value, so a renewed certificate
+      // (usually dropped next to the old one) is one click away.
+      defaultPath: parentDir(current),
+    });
+    if (typeof picked === "string" && picked) {
+      if (which === "cert") tlsCertDraft.value = picked;
+      else tlsKeyDraft.value = picked;
+    }
+  } catch {
+    // Outside the desktop shell (mock/browser dev) the plugin is absent.
+    message.info(t("network.tlsBrowseUnavailable"));
+  }
+}
+
+/**
+ * Apply the TLS pair: persist the paths and restart the server (the
+ * backend restarts when the port OR the TLS source changed). On failure —
+ * e.g. a bad file path — roll back to the previous pair and bring the
+ * server back up with it, so a typo never leaves the service down.
+ */
+async function saveTls(): Promise<void> {
+  const prevCert = settings.tlsCert;
+  const prevKey = settings.tlsKey;
+  settings.tlsCert = tlsCertDraft.value.trim();
+  settings.tlsKey = tlsKeyDraft.value.trim();
+  tlsCertDraft.value = settings.tlsCert;
+  tlsKeyDraft.value = settings.tlsKey;
+  tlsSaving.value = true;
+  try {
+    await persistSettings();
+    await api.serverStart(settings.port);
+    message.success(t("network.tlsApplied"));
+  } catch (e) {
+    message.error(`${t("network.tlsFailed")}${e ? ": " + String(e) : ""}`);
+    settings.tlsCert = prevCert;
+    settings.tlsKey = prevKey;
+    tlsCertDraft.value = prevCert;
+    tlsKeyDraft.value = prevKey;
+    try {
+      await persistSettings();
+      await api.serverStart(settings.port);
+    } catch {
+      // The rollback failed too — the event log carries both errors.
+    }
+  } finally {
+    tlsSaving.value = false;
+  }
+}
+
 // -------------------------------------------------------- connection password
 
 /** Draft being edited; the applied password lives in settings.pw. */
@@ -204,6 +280,43 @@ onBeforeUnmount(() => {
     </section>
 
     <section class="card">
+      <h3 class="section-title">{{ t("network.tlsTitle") }}</h3>
+      <div class="tls-row">
+        <span class="tls-label">{{ t("network.tlsCertLabel") }}</span>
+        <NInput
+          class="tls-input"
+          size="small"
+          :placeholder="t('network.tlsCertPh')"
+          :value="tlsCertDraft"
+          @update:value="(v: string) => (tlsCertDraft = v)"
+        />
+        <button class="icon-btn" :title="t('network.tlsBrowseCert')" @click="void browseTlsFile('cert')">
+          <Icon name="folder" :size="14" />
+        </button>
+      </div>
+      <div class="tls-row">
+        <span class="tls-label">{{ t("network.tlsKeyLabel") }}</span>
+        <NInput
+          class="tls-input"
+          size="small"
+          :placeholder="t('network.tlsKeyPh')"
+          :value="tlsKeyDraft"
+          @update:value="(v: string) => (tlsKeyDraft = v)"
+        />
+        <button class="icon-btn" :title="t('network.tlsBrowseKey')" @click="void browseTlsFile('key')">
+          <Icon name="folder" :size="14" />
+        </button>
+      </div>
+      <div class="tls-row">
+        <span class="tls-label"></span>
+        <NButton size="small" type="primary" :loading="tlsSaving" @click="void saveTls()">
+          {{ t("network.apply") }}
+        </NButton>
+      </div>
+      <p class="hint">{{ t("network.tlsHint") }}</p>
+    </section>
+
+    <section class="card">
       <h3 class="section-title">{{ t("network.pwTitle") }}</h3>
       <div class="pw-row">
         <label class="toggle-item">
@@ -328,6 +441,25 @@ onBeforeUnmount(() => {
 
 .port-input {
   width: 140px;
+}
+
+/* TLS pair rows: label column aligned with the hint text of other cards. */
+.tls-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.tls-label {
+  flex: none;
+  width: 76px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.tls-input {
+  flex: 1;
 }
 
 .pw-row {

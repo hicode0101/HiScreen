@@ -25,7 +25,7 @@ Host picks any display to share · Viewers watch from a browser via QR code · S
 
 ![Host interface](docs/screenshots/HiScreen-1.png)
 
-**Viewer page** (open `http://host-ip:7870` in a browser — no client install needed)
+**Viewer page** (open `https://host-ip:7870` in a browser — no client install needed; on the first visit, skip the self-signed certificate warning via "Advanced, then Proceed")
 
 ![Viewer interface](docs/screenshots/HiScreen-2.png)
 
@@ -35,15 +35,16 @@ Host picks any display to share · Viewers watch from a browser via QR code · S
 
 ## Introduction
 
-HiScreen is a LAN screen-sharing application: the host runs the program, selects a display and clicks "Start Sharing", then any device on the same LAN (phone / tablet / computer) can watch the screen and listen to the audio (system sound / microphone) in real time by opening `http://host-ip:7870` in a browser — no client installation required.
+HiScreen is a LAN screen-sharing application: the host runs the program, selects a display and clicks "Start Sharing", then any device on the same LAN (phone / tablet / computer) can watch the screen and listen to the audio (system sound / microphone) in real time by opening `https://host-ip:7870` in a browser — no client installation required (the server uses a self-signed HTTPS certificate; on the first visit, confirm the browser warning via "Advanced, then Proceed").
 
 ## ✨ Features
 
 **Screen sharing**
 
 - 🖥️ **Multi-display selection**: enumerates all physical displays (resolution / primary flag); pick any one to share and switch live during a session
-- 🌐 **Watch in a browser**: the viewer page is fully self-contained (HTTP + WebSocket), streaming JPEG video frames + PCM audio, with automatic reconnect
+- 🌐 **Watch in a browser**: the viewer page is fully self-contained (HTTPS + WebSocket), streaming JPEG video frames + PCM audio, with automatic reconnect
 - 🎚️ **Adaptive quality (ABR)**: a 5-step quality ladder on the server (fps / JPEG quality / resolution cap) that degrades in perceptual-cost order — JPEG quality first, then a gentle fps drop, and only last the resolution; it automatically shifts up and down based on each viewer's actual arrival and paint rates (with hysteresis to prevent flip-flopping). Level changes apply instantly and are broadcast to viewer pages — no restart needed
+- 🎬 **Dual encoding modes**: the "Video & Quality" page selects **JPEG** (dirty-tile pipeline, watchable in any browser) or **H.264** (OpenH264 software encoding + WebCodecs hardware decoding on viewers — better quality per bit); the codec mode is a session-level choice, **defaulting to H.264 on every launch**; switching takes effect immediately and tells every live viewer to swap pipelines in place, and a static desktop costs zero bandwidth in both modes. H.264 requires WebCodecs in the viewer browser (Chrome / Edge 102+, Firefox 130+); viewers without it see a clear banner
 - 🔊 **System audio sharing**: Windows captures loopback audio via WASAPI; macOS / Linux prefer the PulseAudio/PipeWire monitor source (falls back to the microphone)
 - 🎙️ **Microphone sharing**: enable the mic on the "Video & Quality" page (off by default, session-level — always off on startup), pick a device (dropdown + refresh), adjust volume (0–200%), monitor with a live green→yellow→red level bar; when enabled it is mixed with system audio into one stream
 - 🎛️ **Adjustable quality**: JPEG quality (10–100%) and target frame rate (10–60 FPS) take effect in real time — no share restart
@@ -64,7 +65,7 @@ HiScreen is a LAN screen-sharing application: the host runs the program, selects
 - 📐 **Locked layout**: the viewer page's display area is always sized to the host display's full resolution; on a slow network the resolution drops and upscales proportionally — only sharpness degrades, the layout never jumps around
 - 🐢 **Slow-network banner**: driven directly by the server's ABR level; when the network degrades, a blue banner appears at the top — "Network is slow — video quality lowered automatically"
 - ⛔ **Disconnect banner**: if the server suddenly goes away, connected viewer pages show a red banner (icon + text) at the top and the video area turns gray and dimmed; both recover automatically on reconnect
-- 🔆 **Keep awake**: while the viewer page is in the foreground the device is kept awake (Wake Lock API, with a silent-video fallback for plain-HTTP contexts and automatic retries on failure); switching to another tab releases the lock, switching back re-acquires it — no more screensavers mid-meeting
+- 🔆 **Keep awake**: while the viewer page is in the foreground the device is kept awake (Wake Lock API — the HTTPS distribution makes it broadly available, with a silent-video fallback where it is unsupported and automatic retries on failure); switching to another tab releases the lock, switching back re-acquires it — no more screensavers mid-meeting
 - 🔄 **View rotation**: viewers can rotate the picture in 90° steps (auto-rescaled to fill after rotation) for portrait-oriented viewing
 - ✨ **Sharp / smooth toggle**: viewers can switch the upscale interpolation with one click — smooth interpolation reads clean, nearest-neighbor keeps small text crisp near integer scales (the choice is persisted)
 
@@ -77,10 +78,11 @@ HiScreen is a LAN screen-sharing application: the host runs the program, selects
 
 **Network & operations**
 
+- 🛡️ **HTTPS distribution**: the viewer page and the WebSocket run over TLS end to end (by default a self-signed certificate covering the LAN IP is generated at startup); a real domain certificate (PEM chain + private key paths, with a native file-picker dialog) can be set in Network Settings, which removes the certificate warning for viewers entirely. With the self-signed default, browsers show a "not secure" warning on the first visit — "Advanced, then Proceed" is all it takes. HTTPS exists to satisfy the WebCodecs secure-context requirement: viewer-side H.264 hardware decoding is only exposed on HTTPS / localhost pages
 - 🧱 **Manual firewall config**: the app never touches the system firewall; the network-settings page provides guidance to open the port manually if viewers cannot connect
 - 🔒 **Connection password**: enabled on the "Network Settings" page (session-level, off by default — must be re-enabled each launch); enabling it auto-generates a 6-character random password (letters + digits, ambiguous characters excluded); it can be edited (4–6 letters / digits), regenerated, or copied with one click; when enabled, viewers must enter the correct password to connect — 5 wrong attempts lock that IP for 5 minutes, a correct entry resets the counter immediately
 - 📝 **Event log**: service start / viewer join-leave / share state changes are all recorded; clearable
-- ⚙️ **Persistent settings**: port / quality / fps / audio / mic device & volume / auto-start sharing are all saved in `config.json` (the connection password is session state and never written to disk)
+- ⚙️ **Persistent settings**: port / quality / fps / audio / mic device & volume / auto-start sharing / TLS certificate paths are all saved in `config.json` (the connection password and the codec mode are session state, never written to disk — the codec always starts on H.264)
 
 **UI (inherited from the scaffold base)**
 
@@ -94,19 +96,20 @@ HiScreen is a LAN screen-sharing application: the host runs the program, selects
 | Desktop shell | Rust, Tauri 2, tauri-plugin-opener |
 | Frontend | Vue 3 `<script setup>`, TypeScript strict, Vite 7, Naive UI 2.x, vue-i18n 11 |
 | Screen capture | scrap 0.5 (Windows DXGI / macOS CoreGraphics / Linux X11) |
-| Video encoding | jpeg-encoder (BGRA → JPEG, 4:4:4 no chroma subsampling — text edges stay crisp) |
+| Video encoding | JPEG: jpeg-encoder (BGRA → JPEG, 4:4:4 no chroma subsampling); H.264: OpenH264 software encoder (fixed-point BT.601 BGRA→I420, screen-content tuning, bitrate coupled to the quality slider through the ABR ladder) |
 | Audio capture | Windows WASAPI loopback (direct `windows` crate calls); microphone via cpal (all platforms), mixed with system audio in 20 ms slices when enabled |
-| Distribution server | tokio + axum (static HTTP page + bidirectional WebSocket) |
+| Distribution server | tokio + axum + rustls (HTTPS with a self-signed certificate + bidirectional WebSocket) |
 
-Streaming protocol: WebSocket binary frames with a type byte (`1` = JPEG video, `2` = i16 48 kHz mono PCM audio in 20 ms slices); the control plane uses JSON text frames (meta / quality / notice / ping-pong / stats / chat / resend) plus an auth handshake (need_auth / auth / auth_ok / auth_fail / auth_banned — `auth_banned` carries both the password-failure lockout and the kicked-viewer IP ban, with the remaining seconds). `meta` carries display info, the audio flag and the current ABR level (`abr`); level changes broadcast `{"type":"quality","level":n}`. `resend` lets a viewer whose canvas backing store was recreated (fullscreen toggle / window resize) request the cached keyframe over its own connection, so a static desktop restores sharpness immediately. Chat uses incremental fetching (`chat_since` polling plus server pushes of `chat` / `chat_history` / `chat_err`); system messages are structured `{role:"system", kind, from, ip, text}` and localized client-side.
+Streaming protocol: WebSocket binary frames with a type byte (`1` = full-frame JPEG, `3` = dirty-tile batch, `4` = H.264 Annex-B access unit (`[4][1=IDR|2=delta][au]`), `2` = i16 48 kHz mono PCM audio ADPCM in 20 ms slices); the control plane uses JSON text frames (meta / quality / codec / notice / ping-pong / stats / chat / resend) plus an auth handshake (need_auth / auth / auth_ok / auth_fail / auth_banned — `auth_banned` carries both the password-failure lockout and the kicked-viewer IP ban, with the remaining seconds). `meta` carries display info, the audio flag, the current codec (`codec`) and ABR level (`abr`); ladder shifts broadcast `{"type":"quality","level":n}` and codec switches broadcast `{"type":"codec","codec":...}`. The viewer's WebCodecs decoder derives its config from the SPS embedded in each IDR (avc1.PPCCLL) and reconfigures automatically when the SPS changes (an ABR resolution shift). `resend` lets a viewer whose canvas backing store was recreated (fullscreen toggle / window resize) request the cached keyframe over its own connection, so a static desktop restores sharpness immediately. Chat uses incremental fetching (`chat_since` polling plus server pushes of `chat` / `chat_history` / `chat_err`); system messages are structured `{role:"system", kind, from, ip, text}` and localized client-side.
 
 ## 📦 Requirements
 
 | Dependency | Version |
 |---|---|
 | Node.js | ≥ 20.19 (22+ recommended) |
-| Rust | stable (MSVC toolchain required on Windows) |
+| Rust | stable (MSVC toolchain required on Windows; the H.264 encoder builds OpenH264 from source, so a C compiler is needed) |
 | WebView2 | usually preinstalled on Windows 10/11 |
+| Viewer browser (H.264 mode) | WebCodecs required (Chrome / Edge 102+, Firefox 130+); no requirement in JPEG mode |
 | Linux runtime | desktop session required (X11; Wayland via XWayland), PulseAudio/PipeWire for audio |
 
 ## 🚀 Quick start
@@ -122,7 +125,7 @@ npm run tauri:dev
 npm run tauri:build
 ```
 
-**Workflow**: start HiScreen → the server listens on `:7870` automatically (port changeable in "Network Settings") → on "Start Sharing", pick a display and click start (auto-share is off by default; edit `autoStart` in `config.json` if wanted) → viewers open the address shown in the UI or scan the QR code (entering the connection password first, if enabled) → chat with the audience from the chat panel (or the floating chat window) as needed.
+**Workflow**: start HiScreen → the server listens on `:7870` automatically (port changeable in "Network Settings") → on "Start Sharing", pick a display and click start (auto-share is off by default; edit `autoStart` in `config.json` if wanted) → viewers open the address shown in the UI or scan the QR code (the first visit shows a self-signed certificate warning — "Advanced, then Proceed"; entering the connection password comes first, if enabled) → chat with the audience from the chat panel (or the floating chat window) as needed.
 
 **Browser-only debugging** (no Tauri window; backend-dependent features degrade automatically):
 
@@ -207,19 +210,22 @@ HiScreen/
    ├─ tauri.conf.json             # productName=HiScreen, devUrl :1530
    ├─ capabilities/default.json   # Tauri 2 permission list (window size/position/always-on-top etc. for the overlay)
    ├─ Cargo.toml                  # single source of truth for the version; lib name = HiScreen_lib
+   ├─ examples/gen_h264.rs        # generates an H.264 test stream file (replayed by the mock host for viewer E2E tests)
+   ├─ examples/serve_https.rs     # starts the HTTPS server without the Tauri shell (TLS-path E2E tests)
    └─ src/
       ├─ main.rs                  # HiScreen_lib::run()
       ├─ lib.rs                   # Builder: MediaState ownership + command registration + mixer + service autostart
       ├─ config.rs                # AppConfig: theme/language/port/quality/fps/audio/mic device & volume/auto-share
       ├─ hub.rs                   # shared hub: broadcast channels / audience registry / chat log ring / log ring / share state / ABR level / password & IP bans
-      ├─ capture.rs               # display enumeration / capture thread / JPEG encoding / preview thumbnails
+      ├─ capture.rs               # display enumeration / capture thread / dual codec pipelines (JPEG dirty-tile + H.264 full-frame) / BGRA→I420 conversion / preview thumbnails
       ├─ cursor.rs                # mouse-cursor GDI compositing (Windows, overlaid on streamed frames)
       ├─ audio.rs                 # audio capture (WASAPI loopback / cpal) + resampling/slicing + system/mic mixing
       ├─ mic.rs                   # microphone capture (cpal, all platforms): device enumeration / volume / level meter
       ├─ commands/mod.rs          # all Tauri commands (displays/server/share/chat/notice/password/logs)
       └─ server/
-         ├─ mod.rs                # axum HTTP + WebSocket server (viewer sessions / password auth / IP bans / heartbeat / kick / ABR ladder / chat room)
-         └─ viewer.html           # self-contained viewer page (video/audio/level bar/stats/chat/nickname/rotate/sharp toggle/fullscreen/notices/disconnect & slow-net banners/keep-awake)
+         ├─ mod.rs                # axum + rustls HTTPS server (self-signed cert / viewer sessions / password auth / IP bans / heartbeat / kick / ABR ladder / chat room)
+         ├─ tls.rs                # startup-generated self-signed HTTPS certificate (WebCodecs requires a secure context)
+         └─ viewer.html           # self-contained viewer page (video/audio/level bar/stats/chat/nickname/rotate/sharp toggle/fullscreen/notices/disconnect & slow-net banners/keep-awake/WebCodecs H.264 decoding)
 ```
 
 ## 📖 Common development guides

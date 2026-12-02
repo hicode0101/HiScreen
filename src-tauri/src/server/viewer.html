@@ -137,6 +137,26 @@
     user-select: none;
   }
   #speed-banner[hidden] { display: none; }
+  /* H.264 unsupported: the host streams a codec this browser can't decode.
+     Amber reads as a compatibility warning (between blue "info" and the
+     red disconnect banner). */
+  #codec-banner {
+    position: fixed;
+    top: 0; left: 0; right: 0;
+    z-index: 43;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    padding: 10px 16px;
+    background: rgba(196, 118, 16, 0.94);
+    color: #fff;
+    font-size: 13.5px;
+    font-weight: 600;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
+    user-select: none;
+  }
+  #codec-banner[hidden] { display: none; }
   #waiting {
     position: absolute;
     inset: 0;
@@ -520,6 +540,10 @@
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4.5 11.8a10.6 10.6 0 0 1 15 0"/><path d="M7.7 15a6.3 6.3 0 0 1 8.6 0"/><path d="M12 18.3h.01"/></svg>
       <span id="speed-banner-text"></span>
     </div>
+    <div id="codec-banner" hidden>
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2.5 19.5h19z"/><path d="M12 10v4.5"/><path d="M12 17.2h.01"/></svg>
+      <span id="codec-banner-text"></span>
+    </div>
     <div id="waiting">
       <div class="spinner"></div>
       <div id="waiting-text">等待主机开始分享…</div>
@@ -611,6 +635,7 @@
       rotate: "旋转画面",
       sharp: "锐利显示（无插值放大）",
       smooth: "平滑显示",
+      h264Unsupported: "主机正在使用 H.264 编码，当前浏览器不支持 WebCodecs 硬解——请改用 Chrome / Edge / Firefox 130+，或让主机切换为 JPEG 编码",
       display: "显示器",
       levelShow: "显示声音电平",
       levelHide: "隐藏声音电平",
@@ -649,6 +674,7 @@
       rotate: "Rotate view",
       sharp: "Sharp view (no interpolation)",
       smooth: "Smooth view",
+      h264Unsupported: "The host is streaming H.264, but this browser has no WebCodecs — use Chrome / Edge / Firefox 130+, or ask the host to switch to JPEG",
       display: "Display",
       levelShow: "Show audio level",
       levelHide: "Hide audio level",
@@ -776,7 +802,7 @@
   }
   function connect() {
     var proto = location.protocol === "https:" ? "wss://" : "ws://";
-    try { ws = new WebSocket(proto + location.host + "/ws"); } catch (e) { scheduleReconnect(); return; }
+    try { ws = new WebSocket(proto + location.host + "/ws" + location.search); } catch (e) { scheduleReconnect(); return; }
     ws.binaryType = "arraybuffer";
     ws.onopen = function () {
       connState.textContent = "";
@@ -995,6 +1021,7 @@
           sharing = !!msg.sharing;
           metaFps = msg.fps || 0;
           metaAudio = !!msg.audio;
+          setCodec(msg.codec || "jpeg");
           updatePill(msg.display);
           // The ABR level rides the meta (late joiners included): only a
           // real downgrade shows the slow-network hint — the stream being
@@ -1007,6 +1034,10 @@
         case "quality":
           // The ABR controller stepped the quality ladder on the host.
           setSpeedHint(sharing && msg.level > 0);
+          break;
+        case "codec":
+          // The host switched the encoding mode; swap pipelines in place.
+          setCodec(msg.codec === "h264" ? "h264" : "jpeg");
           break;
         case "notice":
           showToast(msg.text, msg.duration);
@@ -1077,6 +1108,10 @@
     } else if (arr[0] === 3) {
       statArrived++;
       onVideo(3, parseTiles(arr));
+    } else if (arr[0] === 4) {
+      // H.264 access unit: [4][kind 1=IDR | 2=delta][Annex-B AU]
+      statArrived++;
+      onH264Au(arr[1], arr.subarray(2));
     }
   }
 
@@ -1257,7 +1292,16 @@
         ctx.imageSmoothingQuality = "high";
         ctx.drawImage(resizeTmp, 0, 0, bw, bh);
         applySmoothing();
-        scheduleResend();
+        // H.264 keeps the latest decoded IDR locally: re-decode it right
+        // now for a single-resample repaint at the new backing — no network
+        // roundtrip, and it works even on a fully static desktop where no
+        // deltas would flow. The host resend stays as the fallback for
+        // codecs without a locally cached full frame (JPEG).
+        if (codecMode === "h264" && h264.lastIdr && h264.decoder && h264.decoder.state === "configured") {
+          decodeH264(h264.lastIdr, true);
+        } else {
+          scheduleResend();
+        }
       }
     }
     if (canvas.style.width !== cssW + "px" || canvas.style.height !== cssH + "px") {
@@ -1322,6 +1366,132 @@
       off += 6 + len;
     }
     return tiles;
+  }
+
+  // ---------- H.264 (WebCodecs) ----------
+  // Full-frame pipeline: the host streams Annex-B access units
+  // ([4][1=IDR|2=delta][au]). The decoder is configured from the SPS NAL
+  // of the first IDR (codec string "avc1.PPCCLL") and reconfigured when a
+  // later IDR changes stream parameters — an ABR resolution shift recreates
+  // the host encoder, so its first output is a fresh IDR with new SPS.
+  var codecMode = "jpeg";
+  // lastIdr: copy of the newest decoded IDR access unit — the raw material
+  // for the instant backing-store restore after a resize (see layoutCanvas).
+  var h264 = { decoder: null, codecStr: "", ts: 0, warned: false, lastIdr: null };
+  var codecBanner = $("codec-banner"), codecBannerText = $("codec-banner-text");
+
+  function showCodecUnsupported(on) {
+    if (on) codecBannerText.textContent = I18N[LANG].h264Unsupported;
+    codecBanner.hidden = !on;
+  }
+
+  function setCodec(mode) {
+    if (mode === codecMode) return;
+    codecMode = mode;
+    if (codecMode === "h264") {
+      if (typeof VideoDecoder === "undefined") showCodecUnsupported(true);
+    } else {
+      showCodecUnsupported(false);
+      if (h264.decoder) {
+        try { h264.decoder.close(); } catch (e) {}
+        h264.decoder = null;
+        h264.codecStr = "";
+        h264.ts = 0;
+        h264.lastIdr = null;
+      }
+    }
+  }
+
+  // Locate the SPS NAL (type 7) in an Annex-B access unit.
+  function findSps(au) {
+    for (var i = 0; i + 3 < au.length; i++) {
+      if (au[i] === 0 && au[i + 1] === 0 && au[i + 2] === 1) {
+        var hdr = au[i + 3];
+        if ((hdr & 0x1f) === 7) return au.subarray(i + 3);
+      }
+    }
+    return null;
+  }
+
+  // WebCodecs needs the exact parameter set: profile / constraint flags /
+  // level straight from the SPS bytes after the NAL header.
+  function spsCodec(sps) {
+    if (sps.length < 4) return null;
+    var hex = function (b) { return (b < 16 ? "0" : "") + b.toString(16); };
+    return "avc1." + hex(sps[1]) + hex(sps[2]) + hex(sps[3]);
+  }
+
+  function configureH264(str) {
+    h264.codecStr = str;
+    if (!h264.decoder) {
+      h264.decoder = new VideoDecoder({
+        output: onH264VideoFrame,
+        error: function () {
+          // Decoder died (device reset, bad stream): rebuild from the next
+          // IDR instead of spamming errors per delta frame.
+          h264.decoder = null;
+          h264.codecStr = "";
+        },
+      });
+    } else {
+      h264.decoder.reset();
+    }
+    h264.decoder.configure({ codec: str, optimizeForLatency: true });
+  }
+
+  function onH264Au(kind, au) {
+    if (codecMode !== "h264") return;
+    if (typeof VideoDecoder === "undefined") {
+      if (!h264.warned) {
+        h264.warned = true;
+        showCodecUnsupported(true);
+      }
+      return;
+    }
+    if (kind !== 1) {
+      // Deltas need a configured decoder; until the first IDR arrives they
+      // are unwatchable.
+      if (h264.decoder && h264.decoder.state === "configured") decodeH264(au, false);
+      return;
+    }
+    // Keyframe path. When the decode queue is backed up (busy scene on a
+    // slow machine), flush and re-sync on this IDR — same latency philosophy
+    // as the JPEG pipeline's keyframe supersede.
+    var sps = findSps(au);
+    var str = sps ? spsCodec(sps) : h264.codecStr;
+    if (!str) return;
+    if (!h264.decoder || str !== h264.codecStr) {
+      configureH264(str);
+    } else if (h264.decoder.decodeQueueSize > 6) {
+      configureH264(str);
+    }
+    h264.lastIdr = new Uint8Array(au); // copy: source view dies with the message buffer
+    decodeH264(au, true);
+  }
+
+  function decodeH264(au, key) {
+    try {
+      h264.decoder.decode(
+        new EncodedVideoChunk({
+          type: key ? "key" : "delta",
+          timestamp: h264.ts++ * 33333,
+          data: au,
+        }),
+      );
+    } catch (e) {
+      // Malformed chunk: drop it; the next IDR heals the stream.
+    }
+  }
+
+  function onH264VideoFrame(frame) {
+    frameCount++; // "FPS" counts painted frames, like the JPEG pipeline
+    try {
+      paint(frame.displayWidth, frame.displayHeight, function () {
+        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+      });
+    } finally {
+      frame.close();
+    }
   }
 
   // ---------- audio ----------

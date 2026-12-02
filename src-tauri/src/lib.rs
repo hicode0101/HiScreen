@@ -43,6 +43,7 @@ pub struct MediaState {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // Load persisted settings once and share them via managed state.
             let cfg = AppConfig::load(app.handle())?;
@@ -52,6 +53,11 @@ pub fn run() {
 
             let hub = Arc::new(Hub::new(cfg.fps, cfg.quality, cfg.audio, cfg.showCursor));
             hub.mic_gain_pct.store(cfg.micVolume, Ordering::Relaxed);
+            // Codec mode is session-level like the mic switch: every launch
+            // starts on H.264 (better quality per bit; the always-on HTTPS
+            // distribution makes WebCodecs available to viewers). The user
+            // may switch to JPEG at runtime; the choice is not persisted.
+            hub.codec.store(hub::CODEC_H264, Ordering::Relaxed);
             app.manage(MediaState {
                 hub: hub.clone(),
                 server: std::sync::Mutex::new(ServerHandle::offline()),
@@ -72,18 +78,30 @@ pub fn run() {
             hub.log(LogLevel::Info, "HiScreen 已启动");
 
             // Bring the HTTP/WS server up before the window shows so the
-            // viewer URL works right away (bind failure is non-fatal).
+            // viewer URL works right away (bind failure is non-fatal). A
+            // misconfigured custom certificate skips the start entirely —
+            // the server never half-starts on a bad TLS pair; the log tells
+            // the user to fix the paths and apply in network settings.
             if cfg.serverAutoStart {
-                match server::start(hub.clone(), cfg.port) {
-                    Ok(handle) => {
-                        let addr = handle
-                            .addr
-                            .map(|a| a.to_string())
-                            .unwrap_or_else(|| format!("0.0.0.0:{}", cfg.port));
-                        *app.state::<MediaState>().server.lock().unwrap() = handle;
-                        hub.log(LogLevel::Success, format!("网络服务已启动: {addr}"));
+                let tls = match cfg.tls_source() {
+                    Ok(t) => Some(t),
+                    Err(e) => {
+                        hub.log(LogLevel::Error, format!("网络服务未启动: {e}"));
+                        None
                     }
-                    Err(e) => hub.log(LogLevel::Error, format!("网络服务启动失败: {e}")),
+                };
+                if let Some(tls) = tls {
+                    match server::start(hub.clone(), cfg.port, tls) {
+                        Ok(handle) => {
+                            let addr = handle
+                                .addr
+                                .map(|a| a.to_string())
+                                .unwrap_or_else(|| format!("0.0.0.0:{}", cfg.port));
+                            *app.state::<MediaState>().server.lock().unwrap() = handle;
+                            hub.log(LogLevel::Success, format!("网络服务已启动: {addr}"));
+                        }
+                        Err(e) => hub.log(LogLevel::Error, format!("网络服务启动失败: {e}")),
+                    }
                 }
             }
 
@@ -125,6 +143,7 @@ pub fn run() {
             commands::server_start,
             commands::server_stop,
             commands::update_share_params,
+            commands::set_video_codec,
             commands::list_mics,
             commands::get_mic_level,
             commands::update_mic_params,
