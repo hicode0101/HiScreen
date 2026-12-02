@@ -123,14 +123,19 @@ pub fn start(hub: Arc<Hub>, port: u16) -> Result<ServerHandle, String> {
 }
 
 /// ABR quality-ladder table: `(fps, quality, max_width)` ceilings per level.
-/// L0 is unconstrained (the user's config applies as-is); each lower level
-/// trades smoothness/detail for bandwidth so weak links keep flowing.
+/// Ordered by perceptual cost: JPEG quality drops first (a gradual softness,
+/// the cheapest trade), then fps (mild jerkiness), and only last the
+/// resolution (an upscale blur). Resolution stays at the display cap through
+/// L2 so a network wobble costs sharpness, never layout size. L0 caps at
+/// 30 fps / q85: 60 fps at q100 makes full-screen changes out-encode the
+/// capture loop (a stutter the "better" settings cause themselves), while
+/// the step to 4:4:4 chroma needs the headroom.
 const LADDER: [(u32, u32, u32); 5] = [
-    (60, 100, STREAM_MAX_WIDTH),
-    (20, 65, STREAM_MAX_WIDTH),
-    (15, 50, 1600),
-    (10, 40, 1280),
-    (8, 35, 960),
+    (30, 85, STREAM_MAX_WIDTH),
+    (30, 70, STREAM_MAX_WIDTH),
+    (20, 55, STREAM_MAX_WIDTH),
+    (15, 45, 1280),
+    (10, 35, 960),
 ];
 
 /// Window (seconds) between ABR evaluations; a downgrade needs this many
@@ -681,6 +686,18 @@ fn handle_control(
                 }
             };
             hub.push_chat("viewer", from, text);
+        }
+        Some("resend") => {
+            // The viewer recreated its canvas backing store (fullscreen
+            // toggle, window resize) — the browser cleared the bitmap, and
+            // on a static desktop no tiles would flow to repaint it until
+            // the next periodic keyframe. Unicast the cached keyframe to
+            // just this connection so the picture restores immediately.
+            if hub.share.lock().unwrap().sharing {
+                if let Some(kf) = hub.last_keyframe.lock().unwrap().clone() {
+                    let _ = reply_tx.send(Message::Binary(Bytes::from_owner(kf)));
+                }
+            }
         }
         Some("ping") => {
             // Client-initiated latency probe: echo the timestamp back.

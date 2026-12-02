@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use scrap::{Capturer, Display};
 
 use crate::cursor;
@@ -270,6 +270,18 @@ impl TileState {
             .clamp(1, 100) as u8
     }
 
+    /// Stream JPEGs encode as 4:4:4 (no chroma subsampling): the encoder's
+    /// default 4:2:0 halves chroma resolution and smears exactly what screen
+    /// sharing shows — text, thin lines, UI edges (color fringing reads as
+    /// "jaggedness"). Flat screen content tolerates full-res chroma at only
+    /// a modest size increase, so sharpness wins outright. Preview
+    /// thumbnails keep the cheaper default.
+    fn encoder(w: &mut Vec<u8>, quality: u8) -> Encoder<&mut Vec<u8>> {
+        let mut enc = Encoder::new(w, quality);
+        enc.set_sampling_factor(SamplingFactor::F_1_1);
+        enc
+    }
+
     /// Process one streamed frame. Returns true when a keyframe went out.
     fn update(&mut self, hub: &Hub, cur: &[u8], w: usize, h: usize, force_kf: bool) -> bool {
         if force_kf || self.w != w || self.h != h {
@@ -292,9 +304,11 @@ impl TileState {
             return false;
         }
         let total = self.tiles_x * self.tiles_y;
-        if changed.len() == total {
-            // Everything moved (e.g. window dragged over the screen): a
-            // keyframe beats 40 separate tiles.
+        if changed.len() * 4 >= total * 3 {
+            // Almost everything moved (e.g. a video fills the screen or a
+            // window is dragged across it): one keyframe beats three
+            // quarters of the tile grid as separate JPEGs — fewer headers,
+            // one contiguous encode, one decode on the viewer.
             self.send_keyframe(hub, cur);
             return true;
         }
@@ -312,7 +326,7 @@ impl TileState {
                 self.crop.extend_from_slice(&cur[row]);
             }
             let mut jpeg = Vec::with_capacity(32 * 1024);
-            if Encoder::new(&mut jpeg, quality)
+            if Self::encoder(&mut jpeg, quality)
                 .encode(
                     &self.crop,
                     (x1 - x0) as u16,
@@ -373,7 +387,7 @@ impl TileState {
     /// refresh the cache that late joiners are seeded from.
     fn send_keyframe(&mut self, hub: &Hub, cur: &[u8]) {
         let mut jpeg = Vec::with_capacity(96 * 1024);
-        if Encoder::new(&mut jpeg, Self::quality(hub))
+        if Self::encoder(&mut jpeg, Self::quality(hub))
             .encode(cur, self.w as u16, self.h as u16, ColorType::Bgra)
             .is_err()
         {

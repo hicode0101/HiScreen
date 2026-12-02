@@ -43,7 +43,7 @@ HiScreen is a LAN screen-sharing application: the host runs the program, selects
 
 - 🖥️ **Multi-display selection**: enumerates all physical displays (resolution / primary flag); pick any one to share and switch live during a session
 - 🌐 **Watch in a browser**: the viewer page is fully self-contained (HTTP + WebSocket), streaming JPEG video frames + PCM audio, with automatic reconnect
-- 🎚️ **Adaptive quality (ABR)**: a 5-step quality ladder on the server (fps / JPEG quality / resolution cap) automatically shifts up and down based on each viewer's actual arrival and paint rates (with hysteresis to prevent flip-flopping); level changes apply instantly and are broadcast to viewer pages — no restart needed
+- 🎚️ **Adaptive quality (ABR)**: a 5-step quality ladder on the server (fps / JPEG quality / resolution cap) that degrades in perceptual-cost order — JPEG quality first, then a gentle fps drop, and only last the resolution; it automatically shifts up and down based on each viewer's actual arrival and paint rates (with hysteresis to prevent flip-flopping). Level changes apply instantly and are broadcast to viewer pages — no restart needed
 - 🔊 **System audio sharing**: Windows captures loopback audio via WASAPI; macOS / Linux prefer the PulseAudio/PipeWire monitor source (falls back to the microphone)
 - 🎙️ **Microphone sharing**: enable the mic on the "Video & Quality" page (off by default, session-level — always off on startup), pick a device (dropdown + refresh), adjust volume (0–200%), monitor with a live green→yellow→red level bar; when enabled it is mixed with system audio into one stream
 - 🎛️ **Adjustable quality**: JPEG quality (10–100%) and target frame rate (10–60 FPS) take effect in real time — no share restart
@@ -66,6 +66,7 @@ HiScreen is a LAN screen-sharing application: the host runs the program, selects
 - ⛔ **Disconnect banner**: if the server suddenly goes away, connected viewer pages show a red banner (icon + text) at the top and the video area turns gray and dimmed; both recover automatically on reconnect
 - 🔆 **Keep awake**: while the viewer page is in the foreground the device is kept awake (Wake Lock API, with a silent-video fallback for plain-HTTP contexts and automatic retries on failure); switching to another tab releases the lock, switching back re-acquires it — no more screensavers mid-meeting
 - 🔄 **View rotation**: viewers can rotate the picture in 90° steps (auto-rescaled to fill after rotation) for portrait-oriented viewing
+- ✨ **Sharp / smooth toggle**: viewers can switch the upscale interpolation with one click — smooth interpolation reads clean, nearest-neighbor keeps small text crisp near integer scales (the choice is persisted)
 
 **Audience management**
 
@@ -93,11 +94,11 @@ HiScreen is a LAN screen-sharing application: the host runs the program, selects
 | Desktop shell | Rust, Tauri 2, tauri-plugin-opener |
 | Frontend | Vue 3 `<script setup>`, TypeScript strict, Vite 7, Naive UI 2.x, vue-i18n 11 |
 | Screen capture | scrap 0.5 (Windows DXGI / macOS CoreGraphics / Linux X11) |
-| Video encoding | jpeg-encoder (BGRA → JPEG, adjustable quality) |
+| Video encoding | jpeg-encoder (BGRA → JPEG, 4:4:4 no chroma subsampling — text edges stay crisp) |
 | Audio capture | Windows WASAPI loopback (direct `windows` crate calls); microphone via cpal (all platforms), mixed with system audio in 20 ms slices when enabled |
 | Distribution server | tokio + axum (static HTTP page + bidirectional WebSocket) |
 
-Streaming protocol: WebSocket binary frames with a type byte (`1` = JPEG video, `2` = i16 48 kHz mono PCM audio in 20 ms slices); the control plane uses JSON text frames (meta / quality / notice / ping-pong / stats / chat) plus an auth handshake (need_auth / auth / auth_ok / auth_fail / auth_banned — `auth_banned` carries both the password-failure lockout and the kicked-viewer IP ban, with the remaining seconds). `meta` carries display info, the audio flag and the current ABR level (`abr`); level changes broadcast `{"type":"quality","level":n}`. Chat uses incremental fetching (`chat_since` polling plus server pushes of `chat` / `chat_history` / `chat_err`); system messages are structured `{role:"system", kind, from, ip, text}` and localized client-side.
+Streaming protocol: WebSocket binary frames with a type byte (`1` = JPEG video, `2` = i16 48 kHz mono PCM audio in 20 ms slices); the control plane uses JSON text frames (meta / quality / notice / ping-pong / stats / chat / resend) plus an auth handshake (need_auth / auth / auth_ok / auth_fail / auth_banned — `auth_banned` carries both the password-failure lockout and the kicked-viewer IP ban, with the remaining seconds). `meta` carries display info, the audio flag and the current ABR level (`abr`); level changes broadcast `{"type":"quality","level":n}`. `resend` lets a viewer whose canvas backing store was recreated (fullscreen toggle / window resize) request the cached keyframe over its own connection, so a static desktop restores sharpness immediately. Chat uses incremental fetching (`chat_since` polling plus server pushes of `chat` / `chat_history` / `chat_err`); system messages are structured `{role:"system", kind, from, ip, text}` and localized client-side.
 
 ## 📦 Requirements
 
@@ -218,7 +219,7 @@ HiScreen/
       ├─ commands/mod.rs          # all Tauri commands (displays/server/share/chat/notice/password/logs)
       └─ server/
          ├─ mod.rs                # axum HTTP + WebSocket server (viewer sessions / password auth / IP bans / heartbeat / kick / ABR ladder / chat room)
-         └─ viewer.html           # self-contained viewer page (video/audio/level bar/stats/chat/nickname/rotate/fullscreen/notices/disconnect & slow-net banners/keep-awake)
+         └─ viewer.html           # self-contained viewer page (video/audio/level bar/stats/chat/nickname/rotate/sharp toggle/fullscreen/notices/disconnect & slow-net banners/keep-awake)
 ```
 
 ## 📖 Common development guides

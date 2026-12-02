@@ -43,7 +43,7 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 
 - 🖥️ **多显示器选择**：枚举所有物理显示器（分辨率 / 主显示器标记），选择任意一块开始分享，分享中可实时切换
 - 🌐 **浏览器观看**：观众页零依赖（HTTP + WebSocket 自包含页面），视频 JPEG 帧流 + 音频 PCM 流，自动重连
-- 🎚️ **自适应画质（ABR）**：服务端内置 5 档画质阶梯（帧率 / JPEG 质量 / 分辨率上限），根据观众实际到达率与绘制情况自动升降档（带迟滞防抖动）；换档实时生效并广播到观众页，无需重启分享
+- 🎚️ **自适应画质（ABR）**：服务端内置 5 档画质阶梯（帧率 / JPEG 质量 / 分辨率上限），按观感代价排序降级——先降 JPEG 质量、再温和降帧率、最后才降分辨率；根据观众实际到达率与绘制情况自动升降档（带迟滞防抖动），换档实时生效并广播到观众页，无需重启分享
 - 🔊 **系统声音分享**：Windows 通过 WASAPI loopback 采集系统声音；macOS / Linux 优先取 PulseAudio/PipeWire monitor 源（否则麦克风）
 - 🎙️ **麦克风语音分享**：「视频与质量」页开启麦克风（默认关闭、会话级开关，每次启动都不开启），可选设备（下拉 + 刷新按钮）、调节音量（0–200%），绿→黄→红渐变实时电平条试音；开启后与系统声音自动混音推流
 - 🎛️ **画质可调**：视频质量（JPEG 质量 10–100%）与目标帧率（10–60 FPS）实时生效，无需重启分享
@@ -66,6 +66,7 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 - ⛔ **断连提示**：服务端突然断开时，已连接的观众页顶部显示红色横幅（图标 + 文字），实时显示区同步变灰变暗；重连成功自动恢复
 - 🔆 **保持唤醒**：观众页处于前台时保持设备唤醒（Wake Lock API，纯 HTTP 环境自动退化为静默视频兜底，失败自动重试）；切到其它标签页取消保持，切回自动恢复，避免观看中途设备息屏
 - 🔄 **画面旋转**：观众可 90° 步进旋转画面（旋转后自适应缩放铺满），方便竖屏场景观看
+- ✨ **锐利 / 平滑切换**：观众可一键切换放大插值方式——平滑插值观感干净，最近邻锐利在接近整数倍放大时小字更清晰（选择持久保存）
 
 **观众管理**
 
@@ -93,11 +94,11 @@ HiScreen 是一款局域网屏幕分享软件：主机运行本程序，选择�
 | 桌面壳 | Rust、Tauri 2、tauri-plugin-opener |
 | 前端 | Vue 3 `<script setup>`、TypeScript strict、Vite 7、Naive UI 2.x、vue-i18n 11 |
 | 屏幕采集 | scrap 0.5（Windows DXGI / macOS CoreGraphics / Linux X11） |
-| 视频编码 | jpeg-encoder（BGRA → JPEG，质量可调） |
+| 视频编码 | jpeg-encoder（BGRA → JPEG 4:4:4 无色度下采样，文字边缘不发虚） |
 | 音频采集 | Windows WASAPI loopback（windows crate 直调）；麦克风 cpal（全平台），开启后与系统声音 20ms 混音推流 |
 | 分发服务 | tokio + axum（HTTP 静态页 + WebSocket 双向流） |
 
-推流协议：WebSocket 二进制帧，首字节为类型（`1`=JPEG 视频，`2`=i16 48kHz 单声道 PCM 音频，20ms 分片）；控制面为 JSON 文本帧（meta / quality / notice / ping-pong / stats / chat），并含认证握手（need_auth / auth / auth_ok / auth_fail / auth_banned，`auth_banned` 同时承载密码错误锁定与断开观众的 IP 封禁提示，附带剩余秒数）。`meta` 携带显示器信息、音频开关与当前 ABR 档位（`abr`），换档时广播 `{"type":"quality","level":n}`；聊天面为增量拉取（`chat_since` 轮询 + 服务器主动推送 `chat` / `chat_history` / `chat_err`），系统消息为结构化 `{role:"system", kind, from, ip, text}`，由客户端本地化渲染。
+推流协议：WebSocket 二进制帧，首字节为类型（`1`=JPEG 视频，`2`=i16 48kHz 单声道 PCM 音频，20ms 分片）；控制面为 JSON 文本帧（meta / quality / notice / ping-pong / stats / chat / resend），并含认证握手（need_auth / auth / auth_ok / auth_fail / auth_banned，`auth_banned` 同时承载密码错误锁定与断开观众的 IP 封禁提示，附带剩余秒数）。`meta` 携带显示器信息、音频开关与当前 ABR 档位（`abr`），换档时广播 `{"type":"quality","level":n}`；`resend` 供观众在画布背板重建（全屏切换 / 窗口缩放）后单播索取缓存关键帧，静态画面也能立即恢复清晰度；聊天面为增量拉取（`chat_since` 轮询 + 服务器主动推送 `chat` / `chat_history` / `chat_err`），系统消息为结构化 `{role:"system", kind, from, ip, text}`，由客户端本地化渲染。
 
 ## 📦 环境要求
 
@@ -218,7 +219,7 @@ HiScreen/
       ├─ commands/mod.rs          # 全部 Tauri 命令（displays/server/share/chat/notice/password/logs）
       └─ server/
          ├─ mod.rs                # axum HTTP + WebSocket 服务（观众会话/密码认证/IP 封禁/心跳/踢除/ABR 阶梯/聊天室）
-         └─ viewer.html           # 自包含观众页（视频/音频/电平条/统计/群聊/昵称/旋转/全屏/通知/断连与慢网横幅/保持唤醒）
+         └─ viewer.html           # 自包含观众页（视频/音频/电平条/统计/群聊/昵称/旋转/锐利切换/全屏/通知/断连与慢网横幅/保持唤醒）
 ```
 
 ## 📖 常见开发指南
