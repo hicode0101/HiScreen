@@ -2,7 +2,7 @@
 
 # HiScreen
 
-**A LAN screen-sharing tool built with Rust + Tauri 2 + Vue 3**
+**A LAN screen-sharing tool built with Rust + Tauri 2**
 
 [简体中文](README.md) | [English](README_EN.md)
 
@@ -10,10 +10,8 @@ Host picks any display to share · Viewers watch from a browser via QR code · S
 
 ![Rust](https://img.shields.io/badge/Rust-stable-DEA584?logo=rust&logoColor=white)
 ![Tauri](https://img.shields.io/badge/2.x-24C8D8?logo=tauri&logoColor=white)
-![Vue](https://img.shields.io/badge/Vue-3.x-4FC08D?logo=vue.js&logoColor=white)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.x-3178C6?logo=typescript&logoColor=white)
-![Vite](https://img.shields.io/badge/Vite-7.x-646CFF?logo=vite&logoColor=white)
-![Naive UI](https://img.shields.io/badge/Naive_UI-2.x-18A058)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2B%20%7C%20macOS%20%7C%20Linux-blue)](https://github.com/hicode0101/HiScreen)
+[![Release](https://img.shields.io/github/v/release/hicode0101/HiScreen?label=Release&color=green)](https://github.com/hicode0101/HiScreen/releases/latest)
 
 </div>
 
